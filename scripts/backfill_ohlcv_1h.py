@@ -31,7 +31,7 @@ COINS = ("btc", "eth", "xrp", "sol")
 SYMBOLS = {coin: coin.upper() + "USDT" for coin in COINS}
 HOUR_MS = 60 * 60 * 1000
 FIELDS = ("open_time_ms", "open", "high", "low", "close", "volume")
-FUNDING_FIELDS = ("funding_time_ms", "funding_rate")
+FUNDING_FIELDS = ("funding_time_ms", "funding_rate", "source_calc_time_ms")
 FUNDING_URL = "https://data.binance.vision/data/futures/um/monthly/fundingRate"
 
 
@@ -120,10 +120,20 @@ def fetch_funding(symbol: str, start_ms: int, end_ms: int) -> list[dict]:
             if len(item) < 3:
                 continue
             try:
-                ts = normalize_timestamp(item[0])
+                source_ts = normalize_timestamp(item[0])
+                aligned_ts = round(source_ts / HOUR_MS) * HOUR_MS
+                offset_ms = abs(source_ts - aligned_ts)
+                if offset_ms > 1000:
+                    raise ValueError(
+                        f"Funding calc_time is {offset_ms}ms from an hourly boundary: {source_ts}"
+                    )
+                ts = aligned_ts
                 rate = float(item[2])
                 if start_ms <= ts <= end_ms and math.isfinite(rate):
-                    rows[ts] = {"funding_time_ms": ts, "funding_rate": rate}
+                    rows[ts] = {
+                        "funding_time_ms": ts, "funding_rate": rate,
+                        "source_calc_time_ms": source_ts,
+                    }
             except (TypeError, ValueError, IndexError):
                 # Header rows are present in some archive eras and absent in others.
                 continue
