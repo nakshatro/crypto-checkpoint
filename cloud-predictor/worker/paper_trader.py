@@ -94,15 +94,18 @@ def candidate(coin,v,now,forecast_time=None):
  edge=float(band[0] if side=="long" else band[1]); risk=price-edge if side=="long" else edge-price
  if risk<=0:return None
  risk=max(risk,price*.005); stop=price-risk if side=="long" else price+risk; tp=price+1.5*risk if side=="long" else price-1.5*risk
- stamp=forecast_time or v.get("price_time") or now
+ stamp=forecast_time or now
+ entry_stamp=v.get("price_time") or forecast_time or now
  try: dt=datetime.fromisoformat(stamp.replace("Z","+00:00"))
  except Exception: dt=datetime.fromisoformat(now.replace("Z","+00:00"))
+ try: entry_dt=datetime.fromisoformat(entry_stamp.replace("Z","+00:00"))
+ except Exception: entry_dt=dt
  key=coin+"|"+side+"|"+dt.strftime("%Y-%m-%dT%H")
  fr=((v.get("derivatives") or {}).get("funding_rate") or {})
  if isinstance(fr,list): fr=fr[-1] if fr else {}
  try: funding_rate=float(fr.get("fundingRate")) if isinstance(fr,dict) and fr.get("fundingRate") is not None else None
  except Exception: funding_rate=None
- return {"trade_id":key,"coin":coin,"side":side,"funding_rate_at_entry":funding_rate,"funding_source_at_entry":fr.get("source") if isinstance(fr,dict) else None,"signal_time_utc":dt.isoformat(),"entry_price":float(price),"stop_loss":round(stop,10),"take_profit_1":round(tp,10),"p_up":float(p),"confidence":float(conf),"coverage":float(cov),"risk_pct":round(risk/price*100,4),"reward_risk":1.5,"status":"open","exit_price":None,"exit_time_utc":None,"exit_reason":None,"gross_return_pct":None,"net_return_pct":None,"round_trip_cost_pct":round(2*(FEE_SIDE+SLIP_SIDE)*100,4),"evaluation":"Completed 1h candles; if stop and target both hit in one candle, stop is assumed first."}
+ return {"trade_id":key,"coin":coin,"side":side,"funding_rate_at_entry":funding_rate,"funding_source_at_entry":fr.get("source") if isinstance(fr,dict) else None,"signal_time_utc":dt.isoformat(),"entry_time_utc":entry_dt.isoformat(),"entry_price":float(price),"stop_loss":round(stop,10),"take_profit_1":round(tp,10),"p_up":float(p),"confidence":float(conf),"coverage":float(cov),"risk_pct":round(risk/price*100,4),"reward_risk":1.5,"status":"open","exit_price":None,"exit_time_utc":None,"exit_reason":None,"gross_return_pct":None,"net_return_pct":None,"round_trip_cost_pct":round(2*(FEE_SIDE+SLIP_SIDE)*100,4),"evaluation":"Completed 1h candles; if stop and target both hit in one candle, stop is assumed first."}
 def reprice_legacy_closed_trade(trade):
  """Correct legacy short PnL math while clearly retaining estimated funding status."""
  if trade.get("status")!="closed" or "funding_complete" in trade:return False
@@ -128,7 +131,7 @@ def reprice_legacy_closed_trade(trade):
 
 def close(t,price,ts,reason):
  e=t["entry_price"]; gross=directional_return_pct(t["side"],e,price); cost=2*(FEE_SIDE+SLIP_SIDE)*100
- start=datetime.fromisoformat(t["signal_time_utc"].replace("Z","+00:00")); end=datetime.fromtimestamp(ts/1000,timezone.utc)
+ start=datetime.fromisoformat((t.get("entry_time_utc") or t["signal_time_utc"]).replace("Z","+00:00")); end=datetime.fromtimestamp(ts/1000,timezone.utc)
  start_ms=int(start.timestamp()*1000)
  try:
   events=fetch_realized_funding_events(SYMS[t["coin"]],start_ms,ts)
@@ -154,7 +157,7 @@ def main():
  for t in trades:
   if t.get("status")!="open":continue
   try:
-   start=int(datetime.fromisoformat(t["signal_time_utc"].replace("Z","+00:00")).timestamp()*1000)
+   start=int(datetime.fromisoformat((t.get("entry_time_utc") or t["signal_time_utc"]).replace("Z","+00:00")).timestamp()*1000)
    for c in candles(SYMS[t["coin"]],start+1):
     deadline=start+MAX_HOURS*3600000
     if c["t"]>=deadline:
@@ -172,7 +175,7 @@ def main():
  last_entry={}
  for old in trades:
   try:
-   dt=datetime.fromisoformat((old.get("exit_time_utc") or old["signal_time_utc"]).replace("Z","+00:00"))
+   dt=datetime.fromisoformat((old.get("exit_time_utc") or old.get("entry_time_utc") or old["signal_time_utc"]).replace("Z","+00:00"))
    if old["coin"] not in last_entry or dt>last_entry[old["coin"]]:last_entry[old["coin"]]=dt
   except Exception:pass
  open_count=sum(t.get("status")=="open" for t in trades)
