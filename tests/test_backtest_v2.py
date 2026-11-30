@@ -8,6 +8,11 @@ SPEC = importlib.util.spec_from_file_location("backtest_v2", SCRIPT)
 mod = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(mod)
 
+BACKFILL_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "backfill_ohlcv_1h.py"
+BACKFILL_SPEC = importlib.util.spec_from_file_location("backfill_ohlcv_1h", BACKFILL_SCRIPT)
+backfill = importlib.util.module_from_spec(BACKFILL_SPEC)
+BACKFILL_SPEC.loader.exec_module(backfill)
+
 
 class BacktestV2Tests(unittest.TestCase):
     def make_rows(self, n=100):
@@ -47,7 +52,7 @@ class BacktestV2Tests(unittest.TestCase):
 
     def test_binance_spot_microseconds_normalize_to_milliseconds(self):
         self.assertEqual(
-            mod.normalize_timestamp("1735689600000000"),
+            backfill.normalize_timestamp("1735689600000000"),
             1735689600000,
         )
 
@@ -55,7 +60,7 @@ class BacktestV2Tests(unittest.TestCase):
         from datetime import datetime, timezone
         start = int(datetime(2024, 11, 1, tzinfo=timezone.utc).timestamp() * 1000)
         end = int(datetime(2025, 1, 31, 23, tzinfo=timezone.utc).timestamp() * 1000)
-        months = [x.strftime("%Y-%m") for x in mod.month_starts(start, end)]
+        months = [x.strftime("%Y-%m") for x in backfill.month_starts(start, end)]
         self.assertEqual(months, ["2024-11", "2024-12", "2025-01"])
 
 
