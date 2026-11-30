@@ -38,6 +38,13 @@ class BacktestV2Tests(unittest.TestCase):
         self.assertEqual(mod.RISK_PER_TRADE, 0.005)
         self.assertEqual(mod.MAX_PORTFOLIO_RISK_PCT, 0.02)
 
+    def test_hourly_gap_detection(self):
+        rows = self.make_rows(4)
+        self.assertEqual(mod.hourly_gaps(rows), 0)
+        rows[2]["t"] += 3_600_000
+        self.assertEqual(mod.hourly_gaps(rows), 2)
+
+
 
 if __name__ == "__main__":
     unittest.main()
