@@ -63,6 +63,19 @@ class PaperTraderAuditTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertFalse(complete)
 
+    def test_legacy_short_trade_is_repriced_and_funding_flagged(self):
+        trade = {
+            "status": "closed", "side": "short", "entry_price": 100.0,
+            "exit_price": 90.0, "fees_slippage_cost_pct": 0.14,
+            "funding_cost_pct_estimate": 0.03,
+        }
+        self.assertTrue(paper.reprice_legacy_closed_trade(trade))
+        self.assertAlmostEqual(trade["gross_return_pct"], 10.0)
+        self.assertAlmostEqual(trade["net_return_pct"], 9.83)
+        self.assertFalse(trade["funding_complete"])
+        self.assertIn("Legacy trade", trade["funding_note"])
+        self.assertFalse(paper.reprice_legacy_closed_trade(trade))
+
     def test_snapshot_freshness_gate(self):
         now = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
         self.assertTrue(paper.is_fresh_timestamp("2026-11-30T11:30:00+00:00", now))
