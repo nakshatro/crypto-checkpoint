@@ -102,11 +102,64 @@ def signal(rows, strategy):
         short=ret24>=4 and r>=68 and last["c"]<last["o"] and last["c"]<prior_high and vr>=1.35
     return (1 if long else -1 if short else 0), a
 
+def signal_series(rows, strategy):
+    """Precompute the signal for every completed-history length in O(n)."""
+    n = len(rows)
+    out = [(0, None)] * (n + 1)
+    if n < 60:
+        return out
+    closes = [x["c"] for x in rows]
+    vols = [x["v"] for x in rows]
+    e20 = ema(closes, 20)
+    e50 = ema(closes, 50)
+    tr = [0.0] * n
+    for j in range(1, n):
+        prev = closes[j - 1]
+        bar = rows[j]
+        tr[j] = max(bar["h"] - bar["l"], abs(bar["h"] - prev), abs(bar["l"] - prev))
+    tr_prefix = [0.0]
+    for value in tr:
+        tr_prefix.append(tr_prefix[-1] + value)
+
+    for i in range(60, n + 1):
+        idx = i - 1
+        a = (tr_prefix[i] - tr_prefix[i - 14]) / 14
+        if a <= 0:
+            continue
+        dif = [closes[j] - closes[j - 1] for j in range(i - 14, i)]
+        up = sum(max(x, 0) for x in dif) / 14
+        down = sum(max(-x, 0) for x in dif) / 14
+        r = 100.0 if down == 0 else 100 - 100 / (1 + up / down)
+        last = rows[idx]
+        prior = rows[i - 25:i - 1]
+        volbase = mean(vols[i - 25:i - 1])
+        vr = last["v"] / volbase if volbase else 0
+        ret24 = (closes[idx] / closes[i - 25] - 1) * 100
+        if strategy == "trend":
+            prior_high = max(x["h"] for x in prior[-12:])
+            prior_low = min(x["l"] for x in prior[-12:])
+            long = (last["c"] > e20[idx] > e50[idx]
+                    and e50[idx] > e50[i - 6 - 1]
+                    and last["c"] > prior_high and vr >= 1.05)
+            short = (last["c"] < e20[idx] < e50[idx]
+                     and e50[idx] < e50[i - 6 - 1]
+                     and last["c"] < prior_low and vr >= 1.05)
+        else:
+            prior_low = min(x["l"] for x in prior[-12:])
+            prior_high = max(x["h"] for x in prior[-12:])
+            long = (ret24 <= -4 and r <= 32 and last["c"] > last["o"]
+                    and last["c"] > prior_low and vr >= 1.35)
+            short = (ret24 >= 4 and r >= 68 and last["c"] < last["o"]
+                     and last["c"] < prior_high and vr >= 1.35)
+        out[i] = (1 if long else -1 if short else 0, a)
+    return out
+
+
 def run_portfolio(data, funding, mode, strategy):
     capital=START_CAPITAL; peak=capital; max_dd=0.0; positions={}; trades=[]; curve=[]
     timestamps=sorted(set(row["t"] for rows in data.values() for row in rows))
     indexes={c:{x["t"]:i for i,x in enumerate(rows)} for c,rows in data.items()}
-    last_rows={c:[] for c in data}
+    signal_cache={c:signal_series(rows,strategy) for c,rows in data.items()}
     fee=FEE_BPS[mode]/10000; slip=SLIPPAGE_BPS/10000
     for ts in timestamps:
         # Process open positions at this candle, with conservative stop-first intrabar ordering.
@@ -118,7 +171,7 @@ def run_portfolio(data, funding, mode, strategy):
             # previous completed candle still confirms the original direction
             # and price has not already crossed the invalidation stop.
             if pos.get("stage2_pending"):
-                confirmed,_=signal(data[coin][:i],strategy)
+                confirmed,_=signal_cache[coin][i]
                 valid_price=(bar["o"]>pos["stop"]) if side==1 else (bar["o"]<pos["stop"])
                 if confirmed==side and valid_price:
                     add_notional=pos["target_notional"]-pos["notional"]
@@ -163,7 +216,7 @@ def run_portfolio(data, funding, mode, strategy):
             i=indexes[coin].get(ts)
             if i is None or i < 60 or coin in positions or i==0: continue
             hist=rows[:i]
-            side,a=signal(hist,strategy)
+            side,a=signal_cache[coin][i]
             if mode=="spot" and side<0: continue
             if not side or not a: continue
             entry=rows[i]["o"]
