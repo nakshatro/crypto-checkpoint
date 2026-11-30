@@ -592,6 +592,52 @@ def should_log_history(hist,now):
   last=datetime.fromisoformat(hist[-1]["updated_at"].replace("Z","+00:00"))
   return (now-last).total_seconds()>=3300
  except Exception:return True
+def setup_state_events(previous, current, drift_threshold=0.015):
+ """Return one-time messages when a previously published trade setup is stale."""
+ events=[]
+ for coin,old in (previous or {}).items():
+  if not isinstance(old,dict): continue
+  new=(current or {}).get(coin)
+  old_side=str(old.get("side") or "unknown").upper()
+  old_price=_finite_number(old.get("reference_price"))
+  old_stop=_finite_number(old.get("stop_loss"))
+  old_target=_finite_number(old.get("take_profit_1"))
+  old_levels=f"old ref ${old_price:,.6g}, SL ${old_stop:,.6g}, TP ${old_target:,.6g}" if old_price is not None and old_stop is not None and old_target is not None else "previous levels"
+  if not new:
+   events.append({"key":f"setup-invalidated:{coin}:{old_side}","message":f"SETUP INVALIDATED — {coin} {old_side} no longer passes the current model filters; discard {old_levels}."})
+   continue
+  new_side=str(new.get("side") or "unknown").upper()
+  new_price=_finite_number(new.get("reference_price"))
+  new_stop=_finite_number(new.get("stop_loss"))
+  new_target=_finite_number(new.get("take_profit_1"))
+  if new_side!=old_side:
+   events.append({"key":f"setup-invalidated:{coin}:{old_side}","message":f"SETUP INVALIDATED — previous {coin} {old_side} has flipped to {new_side}; discard {old_levels}. Current ref ${new_price:,.6g}, SL ${new_stop:,.6g}, TP ${new_target:,.6g}."})
+  elif old_price and new_price is not None and abs(new_price-old_price)/old_price>=drift_threshold:
+   drift=(new_price/old_price-1)*100
+   events.append({"key":f"setup-updated:{coin}:{new_side}","message":f"SETUP LEVELS UPDATED — {coin} {new_side} reference moved {drift:+.2f}%; previous levels are stale ({old_levels}). New ref ${new_price:,.6g}, SL ${new_stop:,.6g}, TP ${new_target:,.6g}."})
+ return events
+
+
+def pre_move_state_events(previous, current):
+ """Invalidate old early-watch/confirmed states when the current state no longer supports them."""
+ events=[]
+ for coin,old in (previous or {}).items():
+  if not isinstance(old,dict): continue
+  new=(current or {}).get(coin)
+  old_action=str(old.get("action") or "").upper()
+  old_stage=str(old.get("stage") or "").upper()
+  if not new:
+   events.append({"key":f"pre-move-invalidated:{coin}:{old_action}:{old_stage}","message":f"PRE-MOVE SIGNAL INVALIDATED — {coin} {old_action} {old_stage.replace('_',' ')} is no longer active; disregard the previous watch/trigger."})
+   continue
+  new_action=str(new.get("action") or "").upper()
+  new_stage=str(new.get("stage") or "").upper()
+  if new_action!=old_action:
+   events.append({"key":f"pre-move-invalidated:{coin}:{old_action}:{old_stage}","message":f"PRE-MOVE SIGNAL INVALIDATED — {coin} {old_action} replaced by {new_action}; disregard the previous levels."})
+  elif old_stage=="CONFIRMED_TRIGGER" and new_stage!="CONFIRMED_TRIGGER":
+   events.append({"key":f"pre-move-invalidated:{coin}:{old_action}:{old_stage}","message":f"TRIGGER LOST — {coin} {old_action} no longer meets confirmed-trigger conditions; do not use the old trigger."})
+ return events
+
+
 def event_confidence_adjustment(events, now_dt):
  """Apply confidence caution only to genuinely imminent scheduled events."""
  exact=[]; date_only=[]
@@ -829,6 +875,8 @@ def main():
   if isinstance(p,(int,float)) and isinstance(med,(int,float)) and ((p>.55 and med<-.2) or (p<.45 and med>.2)):
    add_event(c+":forecast-conflict",f"CONFLICTING FORECASTS — {c}: model P(up) {p*100:.1f}% vs analogue median {med:+.3f}%.")
  # Derive provisional trade levels only when model direction, confidence and data coverage pass thresholds.
+ previous_setups=nstate.get("last_setup",{}) or {}
+ previous_pre_move=nstate.get("last_pre_move",{}) or {}
  generated_setups={}
  for c,v in snap["coins"].items():
   if "error" in v: continue
@@ -843,9 +891,20 @@ def main():
   risk=max(risk,price*.005); stop=price-risk if side=="long" else price+risk
   target=price+1.5*risk if side=="long" else price-1.5*risk
   setup={"coin":c,"side":side,"reference_price":price,"stop_loss":round(stop,8),"take_profit_1":round(target,8),"risk_pct":round(risk/price*100,2),"reward_risk":1.5,"p_up":p,"confidence":conf,"coverage":coverage}
-  generated_setups[c]=setup; prev=(nstate.get("last_setup",{}) or {}).get(c,{})
-  if prev.get("side")!=side or abs(float(prev.get("reference_price",price))-price)/price>=.015:
+  generated_setups[c]=setup; prev=previous_setups.get(c,{})
+  if not prev:
    add_event("auto-setup:"+c+":"+side,f"PROVISIONAL SETUP — {c} {side.upper()} | reference ${price:,.6g} | SL ${stop:,.6g} | TP1 ${target:,.6g} | model P(up) {p*100:.1f}% | confidence {conf:.2f}. Experimental and uncalibrated; confirm structure before trading.")
+ for event in setup_state_events(previous_setups,generated_setups):
+  add_event(event["key"],event["message"])
+ current_pre_move={}
+ for c,v in snap["coins"].items():
+  if "error" in v: continue
+  pm=v.get("pre_move",{}) or {}; action=pm.get("action","WAIT"); stage=pm.get("stage","NO_EDGE")
+  if action in ("LONG","SHORT") and stage in ("EARLY_WATCH","CONFIRMED_TRIGGER"):
+   current_pre_move[c]={"action":action,"stage":stage}
+ for event in pre_move_state_events(previous_pre_move,current_pre_move):
+  add_event(event["key"],event["message"])
+ nstate["last_pre_move"]=current_pre_move
  nstate["last_setup"]=generated_setups
  if nstate.get("last_hourly_utc_hour")!=hour_key or os.getenv("TELEGRAM_FORCE_SEND","").lower() in ("1","true","yes"):
   lines=["📊 CRYPTO CHECKPOINT","🕒 "+now_dt.strftime("%d %b %Y · %H:%M UTC"),"━━━━━━━━━━━━━━━━━━","⚠️ Experimental model · Not financial advice","", "1️⃣ PRICE & MARKET TREND"]
