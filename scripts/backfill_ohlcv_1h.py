@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Backfill 1h spot and linear USDT candles from Bybit V5.
+"""Backfill 1h spot and USD-M futures candles from Binance Vision archives.
 
 Writes the exact spot paths consumed by scripts/backtest_v2.py:
   data/historical/{coin}_spot_1h.csv.gz
 Also writes separate futures-market candles:
   data/historical/{coin}_linear_1h.csv.gz
 
-No credentials are required. Public market data only.
+No credentials are required. Public archive data only; the window ends at the last completed UTC month.
 """
 from __future__ import annotations
 
