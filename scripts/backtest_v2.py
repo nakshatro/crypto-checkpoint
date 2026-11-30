@@ -104,7 +104,7 @@ def signal(rows, strategy):
 
 def run_portfolio(data, funding, mode, strategy):
     capital=START_CAPITAL; peak=capital; max_dd=0.0; positions={}; trades=[]; curve=[]
-    timestamps=sorted(set(t for rows in data.values() for t in rows))
+    timestamps=sorted(set(row["t"] for rows in data.values() for row in rows))
     indexes={c:{x["t"]:i for i,x in enumerate(rows)} for c,rows in data.items()}
     last_rows={c:[] for c in data}
     fee=FEE_BPS[mode]/10000; slip=SLIPPAGE_BPS/10000
