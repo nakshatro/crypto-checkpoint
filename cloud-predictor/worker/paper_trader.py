@@ -7,15 +7,72 @@ import requests
 ROOT=Path(__file__).resolve().parents[1]; DATA=ROOT/"docs"/"data"; DATA.mkdir(parents=True,exist_ok=True)
 S=requests.Session(); S.headers.update({"User-Agent":"CryptoCheckpointPaperTrader/1.0"})
 SYMS={"BTC":"BTC-USDT-SWAP","ETH":"ETH-USDT-SWAP","XRP":"XRP-USDT-SWAP","SOL":"SOL-USDT-SWAP"}
-FEE_SIDE=.0005; SLIP_SIDE=.0002; MAX_HOURS=72; REENTRY_COOLDOWN_HOURS=72; MAX_OPEN_TRADES=1; MIN_P_UP_LONG=.60; MAX_P_UP_SHORT=.40; MIN_CONFIDENCE=.50; MIN_COVERAGE=.65
+FEE_SIDE=.0005; SLIP_SIDE=.0002; MAX_HOURS=72; REENTRY_COOLDOWN_HOURS=72; MAX_OPEN_TRADES=1; MIN_P_UP_LONG=.60; MAX_P_UP_SHORT=.40; MIN_CONFIDENCE=.50; MIN_COVERAGE=.65; MAX_SNAPSHOT_AGE_MINUTES=90
 def read(p,d):
  try:return json.loads(p.read_text(encoding="utf-8"))
  except Exception:return d
+
+def is_fresh_timestamp(value, now, max_age_minutes=MAX_SNAPSHOT_AGE_MINUTES):
+ try:
+  stamp=datetime.fromisoformat(str(value).replace("Z","+00:00"))
+  age=(now-stamp).total_seconds()
+  return -300<=age<=max_age_minutes*60
+ except Exception:
+  return False
+
+
+def stop_or_target_exit(side, stop, target, candle):
+ """Return conservative intrabar exit; stop is checked first and gaps fill at open."""
+ if side=="long":
+  if candle["o"]<=stop:return candle["o"],"stop_gap"
+  if candle["l"]<=stop:return stop,"stop_loss"
+  if candle["h"]>=target:return target,"take_profit_1"
+ else:
+  if candle["o"]>=stop:return candle["o"],"stop_gap"
+  if candle["h"]>=stop:return stop,"stop_loss"
+  if candle["l"]<=target:return target,"take_profit_1"
+ return None,None
+
+
+def realized_funding_cost_pct(events, side):
+ """Return signed funding cost in percent; positive means paid, negative means received."""
+ if not events:return 0.0,0,True
+ rates=[]
+ for event in events:
+  value=event.get("realizedRate")
+  if value in (None,""):return None,len(events),False
+  try:rates.append(float(value))
+  except (TypeError,ValueError):return None,len(events),False
+ sign=1 if side=="long" else -1
+ return round(sum(rate*100*sign for rate in rates),8),len(rates),True
+
+
+def fetch_realized_funding_events(inst, start_ms, end_ms):
+ """Fetch actual OKX settlement rates for the position holding interval (max 72h)."""
+ response=S.get(
+  "https://www.okx.com/api/v5/public/funding-rate-history",
+  params={"instId":inst,"limit":"100"},
+  timeout=(5,12),
+ )
+ response.raise_for_status()
+ payload=response.json()
+ if str(payload.get("code"))!="0":
+  raise RuntimeError("OKX funding history error: "+str(payload.get("msg","unknown")))
+ events=[]
+ for row in payload.get("data",[]):
+  try:
+   stamp=int(row["fundingTime"])
+   if start_ms<stamp<=end_ms:events.append(row)
+  except (KeyError,TypeError,ValueError):
+   continue
+ return sorted(events,key=lambda x:int(x["fundingTime"]))
+
+
 def candles(inst,after):
  r=S.get("https://www.okx.com/api/v5/market/candles",params={"instId":inst,"bar":"1H","limit":"100"},timeout=(5,12)); r.raise_for_status(); j=r.json()
  if str(j.get("code"))!="0": raise RuntimeError(j.get("msg","OKX candle error"))
  return sorted([{"t":int(x[0]),"o":float(x[1]),"h":float(x[2]),"l":float(x[3]),"c":float(x[4])} for x in j.get("data",[]) if len(x)>=9 and str(x[8])=="1" and int(x[0])>=after],key=lambda x:x["t"])
-def candidate(coin,v,now):
+def candidate(coin,v,now,forecast_time=None):
  h=((v.get("model") or {}).get("horizons") or {}).get("24h") or {}; p=h.get("p_up"); conf=((v.get("model") or {}).get("confidence") or {}).get("value",0); cov=h.get("coverage",0); price=v.get("price"); band=h.get("range")
  if not isinstance(p,(int,float)) or not isinstance(price,(int,float)) or not isinstance(band,list) or len(band)<2:return None
  side="long" if p>=MIN_P_UP_LONG else "short" if p<=MAX_P_UP_SHORT else None
@@ -23,7 +80,7 @@ def candidate(coin,v,now):
  edge=float(band[0] if side=="long" else band[1]); risk=price-edge if side=="long" else edge-price
  if risk<=0:return None
  risk=max(risk,price*.005); stop=price-risk if side=="long" else price+risk; tp=price+1.5*risk if side=="long" else price-1.5*risk
- stamp=v.get("price_time") or now
+ stamp=forecast_time or v.get("price_time") or now
  try: dt=datetime.fromisoformat(stamp.replace("Z","+00:00"))
  except Exception: dt=datetime.fromisoformat(now.replace("Z","+00:00"))
  key=coin+"|"+side+"|"+dt.strftime("%Y-%m-%dT%H")
@@ -35,25 +92,34 @@ def candidate(coin,v,now):
 def close(t,price,ts,reason):
  e=t["entry_price"]; gross=(price/e-1)*100 if t["side"]=="long" else (e/price-1)*100; cost=2*(FEE_SIDE+SLIP_SIDE)*100
  start=datetime.fromisoformat(t["signal_time_utc"].replace("Z","+00:00")); end=datetime.fromtimestamp(ts/1000,timezone.utc)
- intervals=max(0,int((end-start).total_seconds()//(8*3600)))
- rate=t.get("funding_rate_at_entry"); funding_cost=(float(rate)*intervals*100*(1 if t["side"]=="long" else -1)) if isinstance(rate,(int,float)) else None
+ start_ms=int(start.timestamp()*1000)
+ try:
+  events=fetch_realized_funding_events(SYMS[t["coin"]],start_ms,ts)
+  funding_cost,funding_count,funding_complete=realized_funding_cost_pct(events,t["side"])
+  funding_times=[datetime.fromtimestamp(int(x["fundingTime"])/1000,timezone.utc).isoformat() for x in events]
+  funding_rates=[float(x["realizedRate"]) for x in events if x.get("realizedRate") not in (None,"")]
+  funding_note=("Actual realized OKX funding cashflows." if funding_complete and events else "No OKX funding settlement occurred while position was open." if funding_complete else "At least one realized funding rate was missing; net return excludes funding.")
+  funding_source="OKX public funding-rate-history"
+ except Exception as exc:
+  funding_cost=None; funding_count=0; funding_complete=False; funding_times=[]; funding_rates=[]
+  funding_note="OKX realized funding unavailable; net return excludes funding: "+str(exc)[:140]
+  funding_source=None
  net=gross-cost-(funding_cost or 0)
- t.update(status="closed",exit_price=round(price,10),exit_time_utc=end.isoformat(),exit_reason=reason,gross_return_pct=round(gross,4),fees_slippage_cost_pct=round(cost,4),funding_intervals_estimate=intervals,funding_cost_pct_estimate=round(funding_cost,4) if funding_cost is not None else None,funding_note="Estimate using entry funding rate held constant; not historical realized funding." if funding_cost is not None else "Funding unavailable; net return excludes funding.",net_return_pct=round(net,4))
+ t.update(status="closed",exit_price=round(price,10),exit_time_utc=end.isoformat(),exit_reason=reason,gross_return_pct=round(gross,4),fees_slippage_cost_pct=round(cost,4),funding_events_count=funding_count,funding_cost_pct=round(funding_cost,6) if funding_cost is not None else None,funding_complete=funding_complete,funding_source=funding_source,funding_event_times_utc=funding_times,funding_realized_rates=funding_rates,funding_note=funding_note,net_return_pct=round(net,4))
 def main():
  now=datetime.now(timezone.utc).isoformat(); snap=read(DATA/"latest.json",{}); path=DATA/"paper_trades.json"
  store=read(path,{"created_at":now,"method":"Paper simulation only. No real orders. One open position per coin; 72h re-entry cooldown; top-ranked candidates only; max two simultaneous trades.","assumptions":{"fee_per_side_pct":FEE_SIDE*100,"slippage_per_side_pct":SLIP_SIDE*100,"max_hold_hours":MAX_HOURS,"reentry_cooldown_hours":REENTRY_COOLDOWN_HOURS,"max_simultaneous_open_trades":MAX_OPEN_TRADES,"signal_gate":{"long_p_up_min":0.65,"short_p_up_max":0.35,"confidence_min":0.65,"coverage_min":0.80},"same_candle_stop_target":"stop first","funding":"estimated from entry funding rate and 8h intervals; not realized historical funding"},"trades":[]})
  trades=store.get("trades",[]); errors=[]
  store["method"]="Paper simulation only; no real orders. One portfolio position total; 72h re-entry cooldown after exit; 72h maximum hold; highest-ranked eligible signal only. All gate values are recorded below."
- store["assumptions"]={"fee_per_side_pct":FEE_SIDE*100,"slippage_per_side_pct":SLIP_SIDE*100,"max_hold_hours":MAX_HOURS,"reentry_cooldown_hours":REENTRY_COOLDOWN_HOURS,"max_simultaneous_open_trades":MAX_OPEN_TRADES,"signal_gate":{"long_p_up_min":MIN_P_UP_LONG,"short_p_up_max":MAX_P_UP_SHORT,"confidence_min":MIN_CONFIDENCE,"coverage_min":MIN_COVERAGE},"same_candle_stop_target":"stop first","funding":"entry funding rate held constant as a rough estimate; actual historical funding cashflows are not replayed"}
+ store["assumptions"]={"fee_per_side_pct":FEE_SIDE*100,"slippage_per_side_pct":SLIP_SIDE*100,"max_hold_hours":MAX_HOURS,"reentry_cooldown_hours":REENTRY_COOLDOWN_HOURS,"max_simultaneous_open_trades":MAX_OPEN_TRADES,"signal_gate":{"long_p_up_min":MIN_P_UP_LONG,"short_p_up_max":MAX_P_UP_SHORT,"confidence_min":MIN_CONFIDENCE,"coverage_min":MIN_COVERAGE},"same_candle_stop_target":"stop first","funding":"actual realized OKX funding-rate-history settlements during each holding interval; if unavailable, net excludes funding and is flagged"}
  for t in trades:
   if t.get("status")!="open":continue
   try:
    start=int(datetime.fromisoformat(t["signal_time_utc"].replace("Z","+00:00")).timestamp()*1000)
    for c in candles(SYMS[t["coin"]],start+1):
-    sl=(c["l"]<=t["stop_loss"]) if t["side"]=="long" else (c["h"]>=t["stop_loss"])
-    tp=(c["h"]>=t["take_profit_1"]) if t["side"]=="long" else (c["l"]<=t["take_profit_1"])
-    if sl:close(t,t["stop_loss"],c["t"]+3600000,"stop_loss");break
-    if tp:close(t,t["take_profit_1"],c["t"]+3600000,"take_profit_1");break
+    exit_price,exit_reason=stop_or_target_exit(t["side"],t["stop_loss"],t["take_profit_1"],c)
+    if exit_reason:
+     close(t,exit_price,c["t"]+3600000,exit_reason);break
     if c["t"]+3600000>=start+MAX_HOURS*3600000:close(t,c["c"],c["t"]+3600000,"time_exit_72h");break
   except Exception as e:errors.append(t["coin"]+": "+str(e)[:150])
  # Enforce one open position per coin, a 72h cooldown after the latest entry,
@@ -68,11 +134,19 @@ def main():
   except Exception:pass
  open_count=sum(t.get("status")=="open" for t in trades)
  candidates=[]
+ forecast_time=snap.get("updated_at")
+ snapshot_fresh=is_fresh_timestamp(forecast_time,now_dt)
+ if not snapshot_fresh:
+  errors.append("Latest forecast snapshot is stale or has no timestamp; new paper entries blocked.")
  for coin,v in (snap.get("coins") or {}).items():
-  if coin not in SYMS or "error" in v or coin in active:continue
+  if coin not in SYMS or "error" in v or coin in active or not snapshot_fresh:continue
+  price_stamp=v.get("price_time") or v.get("candle_time")
+  if not is_fresh_timestamp(price_stamp,now_dt):
+   errors.append(coin+": stale price/candle timestamp; new paper entry blocked.")
+   continue
   last=last_entry.get(coin)
   if last and (now_dt-last).total_seconds()<REENTRY_COOLDOWN_HOURS*3600:continue
-  t=candidate(coin,v,now)
+  t=candidate(coin,v,now,forecast_time=forecast_time)
   if not t or any(x.get("trade_id")==t["trade_id"] for x in trades):continue
   # Rank signal strength using probability distance from 50%, confidence, coverage,
   # with a mild penalty for larger stop distance. Ranking selects, it does not promise edge.
