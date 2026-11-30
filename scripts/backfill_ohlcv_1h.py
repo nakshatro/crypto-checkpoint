@@ -16,6 +16,7 @@ import zipfile
 import csv
 import gzip
 import json
+import math
 import os
 import sys
 import tempfile
