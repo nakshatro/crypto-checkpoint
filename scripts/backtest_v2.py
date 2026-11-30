@@ -187,7 +187,7 @@ def run_portfolio(data, funding, mode, strategy):
                 unrealized+=pos["side"]*(px-pos["entry_avg"])/pos["entry_avg"]*pos["notional"]
         equity=capital+unrealized; peak=max(peak,equity); max_dd=max(max_dd,(peak-equity)/peak if peak else 0)
         curve.append({"timestamp_ms":ts,"equity_usdt":round(equity,4)})
-    # Force-close remaining positions at last available close.
+    # Force-close remaining positions at each market's final close.
     for coin,pos in list(positions.items()):
         bar=data[coin][-1]; px=bar["c"]; side=pos["side"]
         gross=side*(px-pos["entry_avg"])/pos["entry_avg"]*pos["notional"]
@@ -199,6 +199,16 @@ def run_portfolio(data, funding, mode, strategy):
             "entry_price":round(pos["entry_avg"],8),"exit_price":round(px,8),"notional_usdt":round(pos["notional"],2),
             "gross_pnl_usdt":round(gross,4),"cost_usdt":round(pos["entry_cost"]+exit_cost,4),
             "funding_pnl_usdt":round(pos["funding_pnl"],4),"net_pnl_usdt":round(net,4)})
+    # Record realized end-of-test liquidation in the curve and drawdown statistics.
+    if curve:
+        final_ts=max(rows[-1]["t"] for rows in data.values() if rows)
+        final_equity=capital
+        peak=max(peak,final_equity)
+        max_dd=max(max_dd,(peak-final_equity)/peak if peak else 0)
+        if curve[-1]["timestamp_ms"]==final_ts:
+            curve[-1]["equity_usdt"]=round(final_equity,4)
+        else:
+            curve.append({"timestamp_ms":final_ts,"equity_usdt":round(final_equity,4)})
     wins=[x["net_pnl_usdt"] for x in trades if x["net_pnl_usdt"]>0]
     losses=[x["net_pnl_usdt"] for x in trades if x["net_pnl_usdt"]<0]
     total=sum(x["net_pnl_usdt"] for x in trades)
@@ -216,21 +226,32 @@ def run_portfolio(data, funding, mode, strategy):
         "futures_leverage":1,"spot_shorting":False,"staged_entries":"50% at next-bar open; remaining 50% at the following bar open only if the prior completed candle still confirms the signal and price has not crossed the stop"},
         "trades_detail":trades,"equity_curve":curve}
 
+def hourly_gaps(rows):
+    """Return missing one-hour intervals between adjacent observations."""
+    return sum(1 for left, right in zip(rows, rows[1:])
+               if right["t"] - left["t"] != 3_600_000)
+
+
 def main():
     spot_data={c:read_rows(DATA/f"{c.lower()}_spot_1h.csv.gz") for c in COINS}
     linear_data={c:read_rows(DATA/f"{c.lower()}_linear_1h.csv.gz") for c in COINS}
     def coverage_for(dataset):
-        return {c:{"rows":len(v),"first":v[0]["t"] if v else None,"last":v[-1]["t"] if v else None}
+        return {c:{"rows":len(v),"first":v[0]["t"] if v else None,
+                   "last":v[-1]["t"] if v else None,"hourly_gaps":hourly_gaps(v)}
                 for c,v in dataset.items()}
     coverage={"spot":coverage_for(spot_data),"linear":coverage_for(linear_data)}
     missing_spot=[c for c,v in spot_data.items() if len(v)<500]
     missing_linear=[c for c,v in linear_data.items() if len(v)<500]
-    if missing_spot or missing_linear:
-        report={"status":"blocked_missing_hourly_history",
+    gap_spot=[c for c,v in coverage["spot"].items() if v["hourly_gaps"]>0]
+    gap_linear=[c for c,v in coverage["linear"].items() if v["hourly_gaps"]>0]
+    if missing_spot or missing_linear or gap_spot or gap_linear:
+        report={"status":"blocked_data_quality",
             "required_files":{"spot":"data/historical/{coin}_spot_1h.csv.gz",
                 "futures":"data/historical/{coin}_linear_1h.csv.gz"},
-            "minimum_rows_per_coin_per_market":500,"coverage":coverage,
-            "missing_spot_coins":missing_spot,"missing_linear_coins":missing_linear,
+            "minimum_rows_per_coin_per_market":500,"continuous_hourly_data_required":True,
+            "coverage":coverage,"missing_spot_coins":missing_spot,
+            "missing_linear_coins":missing_linear,"gapped_spot_coins":gap_spot,
+            "gapped_linear_coins":gap_linear,
             "production_model_replay":"Not possible from this archive: historical OI/CVD/liquidation/order-book/on-chain/news/ETF feature snapshots are not stored with forecast timestamps."}
     else:
         funding={c:read_funding(c) for c in COINS}
