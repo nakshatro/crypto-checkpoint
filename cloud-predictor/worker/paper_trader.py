@@ -103,6 +103,29 @@ def candidate(coin,v,now,forecast_time=None):
  try: funding_rate=float(fr.get("fundingRate")) if isinstance(fr,dict) and fr.get("fundingRate") is not None else None
  except Exception: funding_rate=None
  return {"trade_id":key,"coin":coin,"side":side,"funding_rate_at_entry":funding_rate,"funding_source_at_entry":fr.get("source") if isinstance(fr,dict) else None,"signal_time_utc":dt.isoformat(),"entry_price":float(price),"stop_loss":round(stop,10),"take_profit_1":round(tp,10),"p_up":float(p),"confidence":float(conf),"coverage":float(cov),"risk_pct":round(risk/price*100,4),"reward_risk":1.5,"status":"open","exit_price":None,"exit_time_utc":None,"exit_reason":None,"gross_return_pct":None,"net_return_pct":None,"round_trip_cost_pct":round(2*(FEE_SIDE+SLIP_SIDE)*100,4),"evaluation":"Completed 1h candles; if stop and target both hit in one candle, stop is assumed first."}
+def reprice_legacy_closed_trade(trade):
+ """Correct legacy short PnL math while clearly retaining estimated funding status."""
+ if trade.get("status")!="closed" or "funding_complete" in trade:return False
+ entry=trade.get("entry_price"); exit_price=trade.get("exit_price")
+ if not isinstance(entry,(int,float)) or not isinstance(exit_price,(int,float)) or entry<=0:return False
+ gross=directional_return_pct(trade.get("side"),float(entry),float(exit_price))
+ cost=trade.get("fees_slippage_cost_pct",trade.get("round_trip_cost_pct",0))
+ try:cost=float(cost or 0)
+ except (TypeError,ValueError):cost=0.0
+ legacy_funding=trade.get("funding_cost_pct_estimate")
+ try:funding=float(legacy_funding) if legacy_funding is not None else 0.0
+ except (TypeError,ValueError):funding=0.0
+ trade.update(
+  gross_return_pct=round(gross,4),
+  net_return_pct=round(gross-cost-funding,4),
+  funding_complete=False,
+  funding_source="legacy entry-rate estimate" if legacy_funding is not None else None,
+  funding_note="Legacy trade repriced with linear-contract PnL; funding remains an entry-rate estimate or unavailable, not verified realized settlements.",
+  return_calculation="linear USDT-perpetual PnL",
+ )
+ return True
+
+
 def close(t,price,ts,reason):
  e=t["entry_price"]; gross=directional_return_pct(t["side"],e,price); cost=2*(FEE_SIDE+SLIP_SIDE)*100
  start=datetime.fromisoformat(t["signal_time_utc"].replace("Z","+00:00")); end=datetime.fromtimestamp(ts/1000,timezone.utc)
@@ -177,6 +200,8 @@ def main():
  for t in candidates[:slots]:
   t["selection_rule"]="Top-ranked eligible signal; one open portfolio trade total; 72h re-entry cooldown; 72h maximum hold."
   trades.append(t);active.add(t["coin"])
+ for trade in trades:
+  if trade.get("status")=="closed":reprice_legacy_closed_trade(trade)
  closed=[t for t in trades if t.get("status")=="closed"]; wins=sum((t.get("net_return_pct") or 0)>0 for t in closed)
  verified_funding=sum(t.get("funding_complete") is True for t in closed)
  summary={"closed_trades":len(closed),"open_trades":sum(t.get("status")=="open" for t in trades),"wins_net":wins,"losses_or_flat_net":len(closed)-wins,"win_rate_net_pct":round(100*wins/len(closed),2) if closed else None,"mean_net_return_pct":round(sum(t.get("net_return_pct",0) or 0 for t in closed)/len(closed),4) if closed else None,"compounded_net_return_pct":round((math.prod(1+(t.get("net_return_pct",0) or 0)/100 for t in closed)-1)*100,4) if closed else None,"trades_with_verified_realized_funding":verified_funding,"trades_without_verified_realized_funding":len(closed)-verified_funding,"data_gap_exits":sum(t.get("data_gap_exit") is True for t in closed)}
