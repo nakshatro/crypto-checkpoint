@@ -2,7 +2,7 @@
 # Calendar and ETF automation verification refresh: 2026-10-25.
 #!/usr/bin/env python3
 """Experimental Crypto Checkpoint: analogue scenarios plus a five-layer probabilistic model."""
-import json, math, os, statistics, time, re, bisect, sys
+import json, math, os, statistics, time, re, bisect, sys, hashlib
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import requests
@@ -592,6 +592,164 @@ def should_log_history(hist,now):
   last=datetime.fromisoformat(hist[-1]["updated_at"].replace("Z","+00:00"))
   return (now-last).total_seconds()>=3300
  except Exception:return True
+
+def _finite_number(value):
+ try:
+  number=float(value)
+  return round(number,10) if math.isfinite(number) else None
+ except (TypeError,ValueError):
+  return None
+
+
+def build_feature_snapshot(snap, now_dt):
+ """Build a compact, point-in-time record of the inputs and outputs used by CMI."""
+ context=snap.get("model_context",{}) or {}
+ headlines=context.get("headlines",[]) or []
+ headline_digest=hashlib.sha256("\n".join(str(x) for x in headlines).encode("utf-8")).hexdigest()
+ coins={}
+ for coin,v in (snap.get("coins",{}) or {}).items():
+  if not isinstance(v,dict) or "error" in v: continue
+  d=v.get("derivatives",{}) or {}
+  model=v.get("model",{}) or {}
+  fr=d.get("funding_rate")
+  if isinstance(fr,list): fr=fr[-1] if fr else {}
+  if not isinstance(fr,dict): fr={}
+  ls=d.get("global_long_short_ratio")
+  if not isinstance(ls,dict): ls={}
+  tr=d.get("taker_buy_sell_ratio")
+  if not isinstance(tr,dict): tr={}
+  funding_history=[_finite_number(x) for x in (d.get("funding_history") or [])]
+  funding_history=[x for x in funding_history if x is not None]
+  funding_rate=_finite_number(fr.get("fundingRate"))
+  funding_percentile=(sum(x<=funding_rate for x in funding_history)/len(funding_history)) if funding_rate is not None and funding_history else None
+  layer_inputs={}
+  for layer,detail in (model.get("layers",{}) or {}).items():
+   components=[]
+   for component in (detail.get("components",[]) or []):
+    components.append({
+     "name":component.get("name"),
+     "score":_finite_number(component.get("score")),
+     "weight":_finite_number(component.get("weight")),
+    })
+   layer_inputs[layer]={"score":_finite_number(detail.get("score")),"components":components}
+  horizons={}
+  for horizon,values in (model.get("horizons",{}) or {}).items():
+   horizons[horizon]={
+    "p_up":_finite_number(values.get("p_up")),
+    "composite":_finite_number(values.get("composite")),
+    "coverage":_finite_number(values.get("coverage")),
+    "bias":values.get("bias"),
+    "range":values.get("range"),
+   }
+  coins[coin]={
+   "symbol":v.get("symbol"),
+   "price":_finite_number(v.get("price")),
+   "price_source":v.get("price_source"),
+   "price_time_utc":v.get("price_time"),
+   "candle_time_utc":v.get("candle_time"),
+   "technical_features":{
+    key:_finite_number(v.get(key)) for key in (
+     "change_1h_pct","change_4h_pct","change_12h_pct","change_24h_pct",
+     "volume_ratio_24h","ma6_gap_pct","ma24_gap_pct","volatility_24h_pct"
+    )
+   },
+   "derivatives":{
+    "open_interest":_finite_number((d.get("open_interest") or {}).get("openInterest") if isinstance(d.get("open_interest"),dict) else None),
+    "open_interest_source":(d.get("open_interest") or {}).get("source") if isinstance(d.get("open_interest"),dict) else None,
+    "open_interest_timestamp":(d.get("open_interest") or {}).get("timestamp") if isinstance(d.get("open_interest"),dict) else None,
+    "oi_change_24h":_finite_number(d.get("oi_change_24h")),
+    "oi_history_count":d.get("oi_history_count"),
+    "funding_rate":funding_rate,
+    "funding_source":fr.get("source"),
+    "funding_timestamp":fr.get("timestamp") or fr.get("fundingTime"),
+    "funding_history_count":len(funding_history),
+    "funding_percentile":_finite_number(funding_percentile),
+    "long_short_ratio":_finite_number(ls.get("longShortRatio")),
+    "long_short_source":ls.get("source"),
+    "long_short_timestamp":ls.get("timestamp"),
+    "taker_cvd_24h":_finite_number(d.get("taker_cvd_24h")),
+    "taker_cvd_count":d.get("taker_cvd_count"),
+    "recent_taker_buy_sell_ratio":_finite_number(tr.get("buySellRatio")),
+    "recent_taker_source":tr.get("source"),
+    "recent_taker_trade_count":tr.get("trade_count"),
+    "basis":_finite_number(d.get("basis")),
+    "book_imbalance":_finite_number(d.get("book_imbalance")),
+    "recent_liquidations_usd":d.get("recent_liquidations_usd"),
+    "source_availability":{
+     key:("available" if key in d and not (isinstance(d.get(key),dict) and d[key].get("unavailable")) else "unavailable")
+     for key in ("open_interest","funding_rate","global_long_short_ratio","taker_buy_sell_ratio","oi_change_24h","taker_cvd_24h","basis","book_imbalance","recent_liquidations_usd")
+    },
+   },
+   "model":{
+    "version":"five-layer-cmi-experimental-v1",
+    "regime":model.get("regime"),
+    "vol_ratio":_finite_number(model.get("vol_ratio")),
+    "layers":layer_inputs,
+    "horizons":horizons,
+    "patterns":model.get("patterns",[]),
+    "confidence":(model.get("confidence") or {}).get("value"),
+    "confidence_label":(model.get("confidence") or {}).get("label"),
+    "missing_inputs":(model.get("data_quality") or {}).get("missing",[]),
+    "method":model.get("method"),
+   },
+   "market_phase":v.get("market_phase"),
+   "pre_move":{
+    "action":(v.get("pre_move") or {}).get("action"),
+    "stage":(v.get("pre_move") or {}).get("stage"),
+    "confidence":(v.get("pre_move") or {}).get("confidence"),
+    "coverage_pct":(v.get("pre_move") or {}).get("coverage_pct"),
+    "score_long":(v.get("pre_move") or {}).get("score_long"),
+    "score_short":(v.get("pre_move") or {}).get("score_short"),
+    "edge":(v.get("pre_move") or {}).get("edge"),
+    "trigger":(v.get("pre_move") or {}).get("trigger"),
+    "missing":(v.get("pre_move") or {}).get("missing",[]),
+   },
+   "level_validation":v.get("level_validation"),
+   "support_resistance":v.get("support_resistance"),
+   "analogue_forecasts":v.get("forecasts",[]),
+  }
+ record={
+  "schema_version":1,
+  "snapshot_id":hashlib.sha256(str(snap.get("updated_at",now_dt.isoformat())).encode("utf-8")).hexdigest()[:20],
+  "captured_at_utc":snap.get("updated_at",now_dt.isoformat()),
+  "collector_commit":os.getenv("GITHUB_SHA"),
+  "model_version":"five-layer-cmi-experimental-v1",
+  "global_features":{
+   "fear_greed":context.get("fear_greed"),
+   "stablecoin_supply_change_30d":_finite_number(context.get("stablecoin_30d")),
+   "etf_flows":context.get("etf_flows",{}),
+   "events":[{k:e.get(k) for k in ("name","time_utc","date_utc","time_exact","source")} for e in (context.get("events",[]) or [])],
+   "headline_count":len(headlines),
+   "headline_titles_sha256":headline_digest,
+  },
+  "coins":coins,
+  "limitations":{
+   "raw_ohlcv_series_archived_separately":True,
+   "raw_headline_text_not_archived":True,
+   "derivatives_history_series_not_archived":"Current point-in-time summaries, history counts, percentiles and model layer components are archived; raw provider series are not.",
+  },
+ }
+ return record
+
+
+def append_feature_snapshot(path,record):
+ """Append one JSONL record; avoid duplicate writes if a workflow is retried."""
+ path=Path(path)
+ path.parent.mkdir(parents=True,exist_ok=True)
+ snapshot_id=record.get("snapshot_id")
+ if path.exists() and path.stat().st_size:
+  with path.open("rb") as stream:
+   stream.seek(max(0,path.stat().st_size-8192))
+   tail=stream.read().decode("utf-8","replace").splitlines()
+  if tail:
+   try:
+    if json.loads(tail[-1]).get("snapshot_id")==snapshot_id:return False
+   except Exception:pass
+ line=json.dumps(record,separators=(",",":"),allow_nan=False)
+ with path.open("a",encoding="utf-8") as stream:
+  stream.write(line+"\n")
+ return True
+
 def event_confidence_adjustment(events, now_dt):
  """Apply confidence caution only to genuinely imminent scheduled events."""
  exact=[]; date_only=[]
@@ -777,6 +935,12 @@ def main():
  now_dt=datetime.fromisoformat(now.replace("Z","+00:00"))
  if should_log_history(hist,now_dt):
   hist.append({"updated_at":now,"coins":{c:{"price":v["price"],"forecasts":v["forecasts"],"model":v.get("model"),"pre_move":v.get("pre_move"),"market_phase":v.get("market_phase"),"level_validation":v.get("level_validation")} for c,v in snap["coins"].items() if "error" not in v}})
+  try:
+   feature_record=build_feature_snapshot(snap,now_dt)
+   status["feature_archive"]={"ok":append_feature_snapshot(DATA/"feature_snapshots.jsonl",feature_record),"snapshot_id":feature_record["snapshot_id"],"coins":len(feature_record["coins"])}
+  except Exception as archive_error:
+   status["feature_archive"]={"ok":False,"error":str(archive_error)[:180]}
+   issues.append("feature archive: "+str(archive_error)[:160])
  hist=hist[-3000:]
  write_json("history.json",hist)
  event_tracker=update_event_tracker(snap.get("model_context",{}).get("events",[]),snap,hist,now_dt)
