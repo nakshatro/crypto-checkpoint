@@ -56,6 +56,13 @@ class BacktestV2Tests(unittest.TestCase):
             1735689600000,
         )
 
+    def test_funding_calc_time_is_aligned_to_hour(self):
+        aligned, source = backfill.normalize_funding_timestamp("1730419200026")
+        self.assertEqual(aligned, 1730419200000)
+        self.assertEqual(source, 1730419200026)
+        with self.assertRaises(ValueError):
+            backfill.normalize_funding_timestamp("1730419202000")
+
     def test_month_iterator_covers_inclusive_months(self):
         from datetime import datetime, timezone
         start = int(datetime(2024, 11, 1, tzinfo=timezone.utc).timestamp() * 1000)
