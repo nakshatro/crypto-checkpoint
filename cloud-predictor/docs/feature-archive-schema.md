@@ -19,7 +19,7 @@ The collector appends one compact record to `docs/data/feature_snapshots.jsonl` 
 - The collector records the code SHA and model version so later evaluations can segment results by implementation.
 - The archive records source timestamps and provenance when the provider supplies them; unavailable inputs remain explicitly unavailable.
 - Use only forecasts captured before their target outcomes when evaluating predictive skill. Keep forecast origins non-overlapping by horizon and compare against a past-only base-rate benchmark.
-- This archive enables point-in-time feature/forecast auditing. It is not a raw exchange tick archive: raw headline text and full derivatives time series are intentionally not copied into every snapshot. OHLCV history is maintained separately.
+- This archive enables point-in-time feature/forecast auditing. It is not a raw exchange tick archive: raw headline text and full derivatives time series are intentionally not copied into every snapshot. OHLCV candles are not duplicated in this compact archive; consult the separate market-data/backfill artifacts and their retention limits.
 
 ## Privacy and storage
 
