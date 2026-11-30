@@ -45,6 +45,20 @@ class BacktestV2Tests(unittest.TestCase):
         self.assertEqual(mod.hourly_gaps(rows), 2)
 
 
+    def test_binance_spot_microseconds_normalize_to_milliseconds(self):
+        self.assertEqual(
+            mod.normalize_timestamp("1735689600000000"),
+            1735689600000,
+        )
+
+    def test_month_iterator_covers_inclusive_months(self):
+        from datetime import datetime, timezone
+        start = int(datetime(2024, 11, 1, tzinfo=timezone.utc).timestamp() * 1000)
+        end = int(datetime(2025, 1, 31, 23, tzinfo=timezone.utc).timestamp() * 1000)
+        months = [x.strftime("%Y-%m") for x in mod.month_starts(start, end)]
+        self.assertEqual(months, ["2024-11", "2024-12", "2025-01"])
+
+
 
 if __name__ == "__main__":
     unittest.main()
