@@ -21,6 +21,11 @@ def is_fresh_timestamp(value, now, max_age_minutes=MAX_SNAPSHOT_AGE_MINUTES):
   return False
 
 
+def directional_return_pct(side, entry, exit_price):
+ if entry<=0:return 0.0
+ return ((exit_price/entry-1) if side=="long" else ((entry-exit_price)/entry))*100
+
+
 def stop_or_target_exit(side, stop, target, candle):
  """Return conservative intrabar exit; stop is checked first and gaps fill at open."""
  if side=="long":
@@ -99,7 +104,7 @@ def candidate(coin,v,now,forecast_time=None):
  except Exception: funding_rate=None
  return {"trade_id":key,"coin":coin,"side":side,"funding_rate_at_entry":funding_rate,"funding_source_at_entry":fr.get("source") if isinstance(fr,dict) else None,"signal_time_utc":dt.isoformat(),"entry_price":float(price),"stop_loss":round(stop,10),"take_profit_1":round(tp,10),"p_up":float(p),"confidence":float(conf),"coverage":float(cov),"risk_pct":round(risk/price*100,4),"reward_risk":1.5,"status":"open","exit_price":None,"exit_time_utc":None,"exit_reason":None,"gross_return_pct":None,"net_return_pct":None,"round_trip_cost_pct":round(2*(FEE_SIDE+SLIP_SIDE)*100,4),"evaluation":"Completed 1h candles; if stop and target both hit in one candle, stop is assumed first."}
 def close(t,price,ts,reason):
- e=t["entry_price"]; gross=(price/e-1)*100 if t["side"]=="long" else (e/price-1)*100; cost=2*(FEE_SIDE+SLIP_SIDE)*100
+ e=t["entry_price"]; gross=directional_return_pct(t["side"],e,price); cost=2*(FEE_SIDE+SLIP_SIDE)*100
  start=datetime.fromisoformat(t["signal_time_utc"].replace("Z","+00:00")); end=datetime.fromtimestamp(ts/1000,timezone.utc)
  start_ms=int(start.timestamp()*1000)
  try:
