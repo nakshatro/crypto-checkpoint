@@ -58,8 +58,17 @@ def fetch_realized_funding_events(inst, start_ms, end_ms):
  payload=response.json()
  if str(payload.get("code"))!="0":
   raise RuntimeError("OKX funding history error: "+str(payload.get("msg","unknown")))
+ raw_rows=payload.get("data",[])
+ if not raw_rows:
+  raise RuntimeError("OKX returned no funding history; settlement coverage cannot be verified")
+ try:
+  oldest=min(int(row["fundingTime"]) for row in raw_rows)
+ except (KeyError,TypeError,ValueError) as exc:
+  raise RuntimeError("Malformed OKX funding history timestamps") from exc
+ if start_ms<oldest:
+  raise RuntimeError("OKX funding history page does not reach this trade's entry time; funding coverage is incomplete")
  events=[]
- for row in payload.get("data",[]):
+ for row in raw_rows:
   try:
    stamp=int(row["fundingTime"])
    if start_ms<stamp<=end_ms:events.append(row)
@@ -105,22 +114,28 @@ def close(t,price,ts,reason):
   funding_note="OKX realized funding unavailable; net return excludes funding: "+str(exc)[:140]
   funding_source=None
  net=gross-cost-(funding_cost or 0)
- t.update(status="closed",exit_price=round(price,10),exit_time_utc=end.isoformat(),exit_reason=reason,gross_return_pct=round(gross,4),fees_slippage_cost_pct=round(cost,4),funding_events_count=funding_count,funding_cost_pct=round(funding_cost,6) if funding_cost is not None else None,funding_complete=funding_complete,funding_source=funding_source,funding_event_times_utc=funding_times,funding_realized_rates=funding_rates,funding_note=funding_note,net_return_pct=round(net,4))
+ deadline_ms=start_ms+MAX_HOURS*3600000
+ exit_delay_hours=max(0,(ts-deadline_ms)/3600000)
+ t.update(status="closed",exit_price=round(price,10),exit_time_utc=end.isoformat(),exit_reason=reason,gross_return_pct=round(gross,4),fees_slippage_cost_pct=round(cost,4),funding_events_count=funding_count,funding_cost_pct=round(funding_cost,6) if funding_cost is not None else None,funding_complete=funding_complete,funding_source=funding_source,funding_event_times_utc=funding_times,funding_realized_rates=funding_rates,funding_note=funding_note,exit_delay_after_72h_hours=round(exit_delay_hours,2),data_gap_exit=exit_delay_hours>1,funding_note=funding_note,net_return_pct=round(net,4))
 def main():
  now=datetime.now(timezone.utc).isoformat(); snap=read(DATA/"latest.json",{}); path=DATA/"paper_trades.json"
  store=read(path,{"created_at":now,"method":"Paper simulation only. No real orders. One open position per coin; 72h re-entry cooldown; top-ranked candidates only; max two simultaneous trades.","assumptions":{"fee_per_side_pct":FEE_SIDE*100,"slippage_per_side_pct":SLIP_SIDE*100,"max_hold_hours":MAX_HOURS,"reentry_cooldown_hours":REENTRY_COOLDOWN_HOURS,"max_simultaneous_open_trades":MAX_OPEN_TRADES,"signal_gate":{"long_p_up_min":0.65,"short_p_up_max":0.35,"confidence_min":0.65,"coverage_min":0.80},"same_candle_stop_target":"stop first","funding":"estimated from entry funding rate and 8h intervals; not realized historical funding"},"trades":[]})
  trades=store.get("trades",[]); errors=[]
  store["method"]="Paper simulation only; no real orders. One portfolio position total; 72h re-entry cooldown after exit; 72h maximum hold; highest-ranked eligible signal only. All gate values are recorded below."
- store["assumptions"]={"fee_per_side_pct":FEE_SIDE*100,"slippage_per_side_pct":SLIP_SIDE*100,"max_hold_hours":MAX_HOURS,"reentry_cooldown_hours":REENTRY_COOLDOWN_HOURS,"max_simultaneous_open_trades":MAX_OPEN_TRADES,"signal_gate":{"long_p_up_min":MIN_P_UP_LONG,"short_p_up_max":MAX_P_UP_SHORT,"confidence_min":MIN_CONFIDENCE,"coverage_min":MIN_COVERAGE},"same_candle_stop_target":"stop first","funding":"actual realized OKX funding-rate-history settlements during each holding interval; if unavailable, net excludes funding and is flagged"}
+ store["assumptions"]={"fee_per_side_pct":FEE_SIDE*100,"slippage_per_side_pct":SLIP_SIDE*100,"max_hold_hours":MAX_HOURS,"reentry_cooldown_hours":REENTRY_COOLDOWN_HOURS,"max_simultaneous_open_trades":MAX_OPEN_TRADES,"signal_gate":{"long_p_up_min":MIN_P_UP_LONG,"short_p_up_max":MAX_P_UP_SHORT,"confidence_min":MIN_CONFIDENCE,"coverage_min":MIN_COVERAGE},"same_candle_stop_target":"stop first; gaps through stop fill at candle open","stale_snapshot_gate_minutes":MAX_SNAPSHOT_AGE_MINUTES,"funding":"actual realized OKX funding-rate-history settlements during each holding interval; if unavailable, net excludes funding and is flagged"}
  for t in trades:
   if t.get("status")!="open":continue
   try:
    start=int(datetime.fromisoformat(t["signal_time_utc"].replace("Z","+00:00")).timestamp()*1000)
    for c in candles(SYMS[t["coin"]],start+1):
+    deadline=start+MAX_HOURS*3600000
+    if c["t"]>=deadline:
+     close(t,c["o"],c["t"],"time_exit_72h_late_data");break
     exit_price,exit_reason=stop_or_target_exit(t["side"],t["stop_loss"],t["take_profit_1"],c)
     if exit_reason:
      close(t,exit_price,c["t"]+3600000,exit_reason);break
-    if c["t"]+3600000>=start+MAX_HOURS*3600000:close(t,c["c"],c["t"]+3600000,"time_exit_72h");break
+    if c["t"]+3600000>=deadline:
+     close(t,c["c"],c["t"]+3600000,"time_exit_72h");break
   except Exception as e:errors.append(t["coin"]+": "+str(e)[:150])
  # Enforce one open position per coin, a 72h cooldown after the latest entry,
  # and a portfolio cap. Rank all qualifying candidates, then take only the strongest.
@@ -158,7 +173,8 @@ def main():
   t["selection_rule"]="Top-ranked eligible signal; one open portfolio trade total; 72h re-entry cooldown; 72h maximum hold."
   trades.append(t);active.add(t["coin"])
  closed=[t for t in trades if t.get("status")=="closed"]; wins=sum((t.get("net_return_pct") or 0)>0 for t in closed)
- summary={"closed_trades":len(closed),"open_trades":sum(t.get("status")=="open" for t in trades),"wins_net":wins,"losses_or_flat_net":len(closed)-wins,"win_rate_net_pct":round(100*wins/len(closed),2) if closed else None,"mean_net_return_pct":round(sum(t.get("net_return_pct",0) or 0 for t in closed)/len(closed),4) if closed else None,"compounded_net_return_pct":round((math.prod(1+(t.get("net_return_pct",0) or 0)/100 for t in closed)-1)*100,4) if closed else None}
+ verified_funding=sum(t.get("funding_complete") is True for t in closed)
+ summary={"closed_trades":len(closed),"open_trades":sum(t.get("status")=="open" for t in trades),"wins_net":wins,"losses_or_flat_net":len(closed)-wins,"win_rate_net_pct":round(100*wins/len(closed),2) if closed else None,"mean_net_return_pct":round(sum(t.get("net_return_pct",0) or 0 for t in closed)/len(closed),4) if closed else None,"compounded_net_return_pct":round((math.prod(1+(t.get("net_return_pct",0) or 0)/100 for t in closed)-1)*100,4) if closed else None,"trades_with_verified_realized_funding":verified_funding,"trades_without_verified_realized_funding":len(closed)-verified_funding,"data_gap_exits":sum(t.get("data_gap_exit") is True for t in closed)}
  store.update(updated_at=now,trades=trades[-2000:],summary=summary,errors=errors[-20:]);path.write_text(json.dumps(store,indent=2,allow_nan=False),encoding="utf-8")
  print(json.dumps({"updated_at":now,"summary":summary,"errors":errors},indent=2))
 if __name__=="__main__":main()
