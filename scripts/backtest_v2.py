@@ -372,7 +372,7 @@ def main():
         }
         report["limitations"]=["Spot is long-only; futures supports long and short at 1x notional, no leverage.",
             "Spot and futures simulations use their respective Bybit market candles; they are not mixed.",
-            "Funding is sourced from Binance Vision USD-M monthly fundingRate archives; calc_time is mapped to the matching hourly candle timestamp and last_funding_rate is treated as the settlement rate. This is a documented modeling assumption, not an account-specific realized funding ledger; missing rows are not interpolated.",
+            "Funding is sourced from Binance Vision USD-M monthly fundingRate archives; calc_time timestamps within 1 second of an hourly boundary are normalized to that candle timestamp (original timestamps are retained in the archive CSV), and last_funding_rate is treated as the settlement rate. This is a documented modeling assumption, not an account-specific realized funding ledger; missing rows are not interpolated.",
             "No historical OI, taker CVD, liquidations, order-book, ETF, on-chain, macro/news snapshots; production five-layer forecast cannot be replayed.",
             "Staged entry uses 50% at initial entry and a conditional second 50% tranche on the following bar; it is not averaging down.",
             "Intrabar stop is assumed to execute before target if both are touched in one candle; gaps may still worsen fills."]
