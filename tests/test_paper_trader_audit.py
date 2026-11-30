@@ -99,6 +99,7 @@ class PaperTraderAuditTests(unittest.TestCase):
             forecast_time="2026-11-30T11:55:00+00:00",
         )
         self.assertEqual(trade["signal_time_utc"], "2026-11-30T11:55:00+00:00")
+        self.assertEqual(trade["entry_time_utc"], "2026-11-30T11:59:00+00:00")
 
 
 if __name__ == "__main__":
