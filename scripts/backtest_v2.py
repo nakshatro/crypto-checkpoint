@@ -167,6 +167,12 @@ def run_portfolio(data, funding, mode, strategy):
             i=indexes[coin].get(ts)
             if i is None or i==0: continue
             bar=data[coin][i]; side=pos["side"]; exit_px=None; reason=None
+            # Funding settles at the candle timestamp. Charge/credit the
+            # position held into this timestamp before any same-bar exit or
+            # staged add; a position opened later in this loop is not charged.
+            rate=funding.get(coin,{}).get(ts)
+            if mode=="futures" and rate is not None:
+                pos["funding_pnl"] += -side*pos["notional"]*rate
             # Stage 2: add the remaining half at this bar's open only if the
             # previous completed candle still confirms the original direction
             # and price has not already crossed the invalidation stop.
@@ -207,10 +213,6 @@ def run_portfolio(data, funding, mode, strategy):
                     "net_pnl_usdt":round(net,4)})
                 del positions[coin]
                 continue
-            # Funding is charged/credited only on timestamps present in the historical funding file.
-            rate=funding.get(coin,{}).get(ts)
-            if mode=="futures" and rate is not None:
-                pos["funding_pnl"] += -side*pos["notional"]*rate
         # Generate signals from prior completed candle; execute at current candle open.
         for coin,rows in data.items():
             i=indexes[coin].get(ts)
