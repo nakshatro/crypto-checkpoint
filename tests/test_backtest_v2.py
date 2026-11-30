@@ -81,6 +81,32 @@ class BacktestV2Tests(unittest.TestCase):
         self.assertEqual(result["open_positions_at_end"], 0)
 
 
+    def test_spot_buy_hold_baseline_is_reported_net_of_costs(self):
+        rows = self.make_rows(100)
+        result = mod.spot_buy_hold_baseline({"BTC": rows, "ETH": rows})
+        self.assertEqual(result["starting_capital_usdt"], 1000.0)
+        self.assertEqual(result["ending_capital_usdt"], 1000.0 + result["net_pnl_usdt"])
+        self.assertEqual(set(result["per_coin"]), {"BTC", "ETH"})
+
+    def test_funding_settles_before_same_timestamp_stop_exit(self):
+        from unittest.mock import patch
+        rows = []
+        for i in range(62):
+            bar = {"t": i * 3_600_000, "o": 100.0, "h": 101.0,
+                   "l": 99.0, "c": 100.0, "v": 1000.0}
+            rows.append(bar)
+        rows[61]["l"] = 98.0
+        cached = [(0, None)] * 63
+        cached[60] = (1, 1.0)
+        with patch.object(mod, "signal_series", return_value=cached):
+            result = mod.run_portfolio(
+                {"BTC": rows}, {"BTC": {61 * 3_600_000: 0.01}},
+                "futures", "trend"
+            )
+        self.assertEqual(result["trades"], 1)
+        self.assertEqual(result["trades_detail"][0]["exit_reason"], "stop")
+        self.assertAlmostEqual(result["trades_detail"][0]["funding_pnl_usdt"], -0.5, places=6)
+
     def test_precomputed_signals_match_reference_implementation(self):
         rows = self.make_rows(120)
         for strategy in ("trend", "reversal"):
