@@ -129,10 +129,14 @@ def run_portfolio(data, funding, mode, strategy):
                     pos["entry_cost"]+=add_notional*(fee+slip)
                 pos["stage2_pending"]=False
             if side==1:
-                if bar["l"]<=pos["stop"]: exit_px=pos["stop"]; reason="stop"
+                # A stop-market order fills at the opening price when the market gaps
+                # through the stop; using the stop price would overstate performance.
+                if bar["o"]<=pos["stop"]: exit_px=bar["o"]; reason="stop_gap"
+                elif bar["l"]<=pos["stop"]: exit_px=pos["stop"]; reason="stop"
                 elif bar["h"]>=pos["target"]: exit_px=pos["target"]; reason="target"
             else:
-                if bar["h"]>=pos["stop"]: exit_px=pos["stop"]; reason="stop"
+                if bar["o"]>=pos["stop"]: exit_px=bar["o"]; reason="stop_gap"
+                elif bar["h"]>=pos["stop"]: exit_px=pos["stop"]; reason="stop"
                 elif bar["l"]<=pos["target"]: exit_px=pos["target"]; reason="target"
             if reason is None and (ts-pos["entry_ts"])/3600000>=MAX_HOLD_HOURS:
                 exit_px=bar["c"]; reason="time"
@@ -244,14 +248,21 @@ def main():
     missing_linear=[c for c,v in linear_data.items() if len(v)<500]
     gap_spot=[c for c,v in coverage["spot"].items() if v["hourly_gaps"]>0]
     gap_linear=[c for c,v in coverage["linear"].items() if v["hourly_gaps"]>0]
-    if missing_spot or missing_linear or gap_spot or gap_linear:
+    def unaligned(dataset):
+        bounds={(v[0]["t"],v[-1]["t"]) for v in dataset.values() if v}
+        return len(bounds)>1 or any(not v for v in dataset.values())
+    unaligned_spot=unaligned(spot_data)
+    unaligned_linear=unaligned(linear_data)
+    if (missing_spot or missing_linear or gap_spot or gap_linear
+            or unaligned_spot or unaligned_linear):
         report={"status":"blocked_data_quality",
             "required_files":{"spot":"data/historical/{coin}_spot_1h.csv.gz",
                 "futures":"data/historical/{coin}_linear_1h.csv.gz"},
             "minimum_rows_per_coin_per_market":500,"continuous_hourly_data_required":True,
             "coverage":coverage,"missing_spot_coins":missing_spot,
             "missing_linear_coins":missing_linear,"gapped_spot_coins":gap_spot,
-            "gapped_linear_coins":gap_linear,
+            "gapped_linear_coins":gap_linear,"unaligned_spot_market":unaligned_spot,
+            "unaligned_linear_market":unaligned_linear,
             "production_model_replay":"Not possible from this archive: historical OI/CVD/liquidation/order-book/on-chain/news/ETF feature snapshots are not stored with forecast timestamps."}
     else:
         funding={c:read_funding(c) for c in COINS}
