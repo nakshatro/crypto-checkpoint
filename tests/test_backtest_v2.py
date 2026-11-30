@@ -87,6 +87,9 @@ class BacktestV2Tests(unittest.TestCase):
         self.assertEqual(result["starting_capital_usdt"], 1000.0)
         self.assertEqual(result["ending_capital_usdt"], 1000.0 + result["net_pnl_usdt"])
         self.assertEqual(set(result["per_coin"]), {"BTC", "ETH"})
+        reduced = mod.spot_buy_hold_baseline({"BTC": rows, "ETH": rows}, 0.4)
+        self.assertEqual(reduced["gross_exposure_pct"], 40.0)
+        self.assertEqual(reduced["ending_capital_usdt"], 1000.0 + reduced["net_pnl_usdt"])
 
     def test_funding_settles_before_same_timestamp_stop_exit(self):
         from unittest.mock import patch
