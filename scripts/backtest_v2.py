@@ -285,12 +285,14 @@ def run_portfolio(data, funding, mode, strategy):
         "futures_leverage":1,"spot_shorting":False,"staged_entries":"50% at next-bar open; remaining 50% at the following bar open only if the prior completed candle still confirms the signal and price has not crossed the stop"},
         "trades_detail":trades,"equity_curve":curve}
 
-def spot_buy_hold_baseline(data):
-    """Equal-weight 100%-invested spot buy-and-hold reference, net of costs."""
+def spot_buy_hold_baseline(data, invested_pct=1.0):
+    """Equal-weight spot buy-and-hold reference, net of costs."""
     coins = [coin for coin, rows in data.items() if rows]
     if not coins:
         return {"status": "unavailable"}
-    allocation = START_CAPITAL / len(coins)
+    if not 0 < invested_pct <= 1:
+        raise ValueError("invested_pct must be in (0, 1]")
+    allocation = START_CAPITAL * invested_pct / len(coins)
     fee_slip = (FEE_BPS["spot"] + SLIPPAGE_BPS) / 10000
     per_coin = {}
     total_net = 0.0
@@ -311,7 +313,8 @@ def spot_buy_hold_baseline(data):
             "return_pct_on_allocation": round(net / allocation * 100, 2),
         }
     return {
-        "method": "100% capital equally allocated across four spot assets at first close; held to final close; no rebalancing; same spot fee/slippage assumptions on entry and exit",
+        "method": f"{invested_pct:.0%} of capital equally allocated across spot assets at first close; held to final close; no rebalancing; same spot fee/slippage assumptions on entry and exit",
+        "gross_exposure_pct": round(invested_pct * 100, 2),
         "starting_capital_usdt": START_CAPITAL,
         "ending_capital_usdt": round(START_CAPITAL + total_net, 2),
         "net_pnl_usdt": round(total_net, 2),
@@ -364,7 +367,8 @@ def main():
             for strategy in ("reversal","trend"):
                 report["modes"][mode][strategy]=run_portfolio(dataset,funding,mode,strategy)
         report["benchmarks"] = {
-            "spot_equal_weight_buy_and_hold": spot_buy_hold_baseline(spot_data)
+            "spot_equal_weight_buy_and_hold_100pct": spot_buy_hold_baseline(spot_data, 1.0),
+            "spot_equal_weight_buy_and_hold_40pct": spot_buy_hold_baseline(spot_data, 0.4)
         }
         report["limitations"]=["Spot is long-only; futures supports long and short at 1x notional, no leverage.",
             "Spot and futures simulations use their respective Bybit market candles; they are not mixed.",
