@@ -592,6 +592,18 @@ def should_log_history(hist,now):
   last=datetime.fromisoformat(hist[-1]["updated_at"].replace("Z","+00:00"))
   return (now-last).total_seconds()>=3300
  except Exception:return True
+def _to_finite_float(value):
+ try:
+  number=float(value)
+  return number if math.isfinite(number) else None
+ except (TypeError,ValueError):
+  return None
+
+
+def _format_level(value):
+ return f"${value:,.6g}" if value is not None else "N/A"
+
+
 def setup_state_events(previous, current, drift_threshold=0.015):
  """Return one-time messages when a previously published trade setup is stale."""
  events=[]
@@ -599,22 +611,22 @@ def setup_state_events(previous, current, drift_threshold=0.015):
   if not isinstance(old,dict): continue
   new=(current or {}).get(coin)
   old_side=str(old.get("side") or "unknown").upper()
-  old_price=_finite_number(old.get("reference_price"))
-  old_stop=_finite_number(old.get("stop_loss"))
-  old_target=_finite_number(old.get("take_profit_1"))
+  old_price=_to_finite_float(old.get("reference_price"))
+  old_stop=_to_finite_float(old.get("stop_loss"))
+  old_target=_to_finite_float(old.get("take_profit_1"))
   old_levels=f"old ref ${old_price:,.6g}, SL ${old_stop:,.6g}, TP ${old_target:,.6g}" if old_price is not None and old_stop is not None and old_target is not None else "previous levels"
   if not new:
    events.append({"key":f"setup-invalidated:{coin}:{old_side}","message":f"SETUP INVALIDATED — {coin} {old_side} no longer passes the current model filters; discard {old_levels}."})
    continue
   new_side=str(new.get("side") or "unknown").upper()
-  new_price=_finite_number(new.get("reference_price"))
-  new_stop=_finite_number(new.get("stop_loss"))
-  new_target=_finite_number(new.get("take_profit_1"))
+  new_price=_to_finite_float(new.get("reference_price"))
+  new_stop=_to_finite_float(new.get("stop_loss"))
+  new_target=_to_finite_float(new.get("take_profit_1"))
   if new_side!=old_side:
-   events.append({"key":f"setup-invalidated:{coin}:{old_side}","message":f"SETUP INVALIDATED — previous {coin} {old_side} has flipped to {new_side}; discard {old_levels}. Current ref ${new_price:,.6g}, SL ${new_stop:,.6g}, TP ${new_target:,.6g}."})
+   events.append({"key":f"setup-invalidated:{coin}:{old_side}","message":f"SETUP INVALIDATED — previous {coin} {old_side} has flipped to {new_side}; discard {old_levels}. Current ref {_format_level(new_price)}, SL {_format_level(new_stop)}, TP {_format_level(new_target)}."})
   elif old_price and new_price is not None and abs(new_price-old_price)/old_price>=drift_threshold:
    drift=(new_price/old_price-1)*100
-   events.append({"key":f"setup-updated:{coin}:{new_side}","message":f"SETUP LEVELS UPDATED — {coin} {new_side} reference moved {drift:+.2f}%; previous levels are stale ({old_levels}). New ref ${new_price:,.6g}, SL ${new_stop:,.6g}, TP ${new_target:,.6g}."})
+   events.append({"key":f"setup-updated:{coin}:{new_side}","message":f"SETUP LEVELS UPDATED — {coin} {new_side} reference moved {drift:+.2f}%; previous levels are stale ({old_levels}). New ref {_format_level(new_price)}, SL {_format_level(new_stop)}, TP {_format_level(new_target)}."})
  return events
 
 
