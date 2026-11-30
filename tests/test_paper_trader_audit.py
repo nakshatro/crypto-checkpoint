@@ -13,6 +13,11 @@ class PaperTraderAuditTests(unittest.TestCase):
     def candle(self, o, h, low, close):
         return {"o": o, "h": h, "l": low, "c": close}
 
+    def test_linear_contract_return_is_symmetric_for_long_and_short(self):
+        self.assertAlmostEqual(paper.directional_return_pct("long", 100.0, 110.0), 10.0)
+        self.assertAlmostEqual(paper.directional_return_pct("short", 100.0, 90.0), 10.0)
+        self.assertAlmostEqual(paper.directional_return_pct("short", 100.0, 105.0), -5.0)
+
     def test_long_stop_gap_fills_at_open_not_stop(self):
         price, reason = paper.stop_or_target_exit(
             "long", 98.0, 104.0, self.candle(95.0, 105.0, 90.0, 100.0)
