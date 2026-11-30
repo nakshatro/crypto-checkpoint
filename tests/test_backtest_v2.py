@@ -64,6 +64,16 @@ class BacktestV2Tests(unittest.TestCase):
         self.assertEqual(months, ["2024-11", "2024-12", "2025-01"])
 
 
+    def test_portfolio_runner_uses_candle_timestamps(self):
+        result = mod.run_portfolio(
+            {"BTC": self.make_rows(100)}, {}, "spot", "trend"
+        )
+        self.assertEqual(result["starting_capital_usdt"], 1000.0)
+        self.assertEqual(result["ending_capital_usdt"], 1000.0)
+        self.assertEqual(result["trades"], 0)
+        self.assertEqual(result["open_positions_at_end"], 0)
+
+
 
 if __name__ == "__main__":
     unittest.main()
