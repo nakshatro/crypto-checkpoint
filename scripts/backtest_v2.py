@@ -285,6 +285,41 @@ def run_portfolio(data, funding, mode, strategy):
         "futures_leverage":1,"spot_shorting":False,"staged_entries":"50% at next-bar open; remaining 50% at the following bar open only if the prior completed candle still confirms the signal and price has not crossed the stop"},
         "trades_detail":trades,"equity_curve":curve}
 
+def spot_buy_hold_baseline(data):
+    """Equal-weight 100%-invested spot buy-and-hold reference, net of costs."""
+    coins = [coin for coin, rows in data.items() if rows]
+    if not coins:
+        return {"status": "unavailable"}
+    allocation = START_CAPITAL / len(coins)
+    fee_slip = (FEE_BPS["spot"] + SLIPPAGE_BPS) / 10000
+    per_coin = {}
+    total_net = 0.0
+    for coin in coins:
+        rows = data[coin]
+        entry = rows[0]["c"]
+        exit_px = rows[-1]["c"]
+        ending_notional = allocation * exit_px / entry
+        gross = ending_notional - allocation
+        costs = allocation * fee_slip + ending_notional * fee_slip
+        net = gross - costs
+        total_net += net
+        per_coin[coin] = {
+            "start_close": entry, "end_close": exit_px,
+            "gross_pnl_usdt": round(gross, 4),
+            "cost_usdt": round(costs, 4),
+            "net_pnl_usdt": round(net, 4),
+            "return_pct_on_allocation": round(net / allocation * 100, 2),
+        }
+    return {
+        "method": "100% capital equally allocated across four spot assets at first close; held to final close; no rebalancing; same spot fee/slippage assumptions on entry and exit",
+        "starting_capital_usdt": START_CAPITAL,
+        "ending_capital_usdt": round(START_CAPITAL + total_net, 2),
+        "net_pnl_usdt": round(total_net, 2),
+        "return_pct": round(total_net / START_CAPITAL * 100, 2),
+        "per_coin": per_coin,
+    }
+
+
 def hourly_gaps(rows):
     """Return missing one-hour intervals between adjacent observations."""
     return sum(1 for left, right in zip(rows, rows[1:])
@@ -328,6 +363,9 @@ def main():
             report["modes"][mode]={}
             for strategy in ("reversal","trend"):
                 report["modes"][mode][strategy]=run_portfolio(dataset,funding,mode,strategy)
+        report["benchmarks"] = {
+            "spot_equal_weight_buy_and_hold": spot_buy_hold_baseline(spot_data)
+        }
         report["limitations"]=["Spot is long-only; futures supports long and short at 1x notional, no leverage.",
             "Spot and futures simulations use their respective Bybit market candles; they are not mixed.",
             "Funding is sourced from Binance Vision USD-M monthly fundingRate archives; calc_time is mapped to the matching hourly candle timestamp and last_funding_rate is treated as the settlement rate. This is a documented modeling assumption, not an account-specific realized funding ledger; missing rows are not interpolated.",
