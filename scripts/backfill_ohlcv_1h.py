@@ -28,6 +28,8 @@ COINS = ("btc", "eth", "xrp", "sol")
 SYMBOLS = {coin: coin.upper() + "USDT" for coin in COINS}
 HOUR_MS = 60 * 60 * 1000
 FIELDS = ("open_time_ms", "open", "high", "low", "close", "volume")
+FUNDING_FIELDS = ("funding_time_ms", "funding_rate")
+FUNDING_URL = "https://api.bybit.com/v5/market/funding/history"
 
 
 def request_page(category: str, symbol: str, start_ms: int, end_ms: int,
@@ -77,6 +79,67 @@ def fetch_market(category: str, symbol: str, start_ms: int, end_ms: int) -> list
         cursor = window_end + HOUR_MS
         time.sleep(0.12)
     return [rows[k] for k in sorted(rows)]
+
+
+def fetch_funding(symbol: str, start_ms: int, end_ms: int) -> list[dict]:
+    """Fetch complete Bybit linear funding history using the endpoint cursor."""
+    rows: dict[int, dict] = {}
+    cursor = None
+    seen_cursors = set()
+    while True:
+        params = {
+            "category": "linear", "symbol": symbol,
+            "startTime": start_ms, "endTime": end_ms, "limit": 200,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        url = FUNDING_URL + "?" + urllib.parse.urlencode(params)
+        payload = None
+        for attempt in range(6):
+            try:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": "crypto-checkpoint-backtest/2.0"}
+                )
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                if payload.get("retCode") != 0:
+                    raise RuntimeError(
+                        f"Bybit funding retCode={payload.get('retCode')}: {payload.get('retMsg')}"
+                    )
+                break
+            except Exception:
+                if attempt == 5:
+                    raise
+                time.sleep(min(2 ** attempt, 30))
+        result = payload.get("result", {})
+        page = result.get("list", [])
+        for item in page:
+            ts = int(item.get("fundingRateTimestamp") or item.get("funding_time_ms"))
+            rate = float(item["fundingRate"])
+            if start_ms <= ts <= end_ms and math.isfinite(rate):
+                rows[ts] = {"funding_time_ms": ts, "funding_rate": rate}
+        next_cursor = result.get("nextPageCursor")
+        if not next_cursor or next_cursor in seen_cursors or not page:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+        time.sleep(0.12)
+    return [rows[k] for k in sorted(rows)]
+
+
+def write_funding_gzip_csv(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=path.name, suffix=".tmp", dir=path.parent)
+    os.close(fd)
+    try:
+        with gzip.open(temp_name, "wt", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=FUNDING_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
 
 
 def write_gzip_csv(path: Path, rows: list[dict]) -> None:
@@ -138,7 +201,7 @@ def main() -> int:
         "interval": "1h", "requested_days": args.days,
         "start_utc": datetime.fromtimestamp(start_ms / 1000, timezone.utc).isoformat(),
         "end_utc": datetime.fromtimestamp(end_ms / 1000, timezone.utc).isoformat(),
-        "markets": {}, "passed": True,
+        "markets": {}, "funding": {}, "passed": True,
     }
 
     for coin, symbol in SYMBOLS.items():
@@ -156,6 +219,21 @@ def main() -> int:
                 report["passed"] = False
             print(f"  {result['rows']}/{result['expected_rows']} candles "
                   f"({result['coverage_pct']}% coverage)", flush=True)
+
+        print(f"Fetching funding history {symbol} ...", flush=True)
+        funding_rows = fetch_funding(symbol, start_ms, end_ms)
+        funding_path = output / f"{coin}_funding.csv.gz"
+        write_funding_gzip_csv(funding_path, funding_rows)
+        funding_times = [int(x["funding_time_ms"]) for x in funding_rows]
+        report["funding"][coin] = {
+            "file": str(funding_path), "rows": len(funding_rows),
+            "first_funding_utc": datetime.fromtimestamp(funding_times[0] / 1000, timezone.utc).isoformat() if funding_times else None,
+            "last_funding_utc": datetime.fromtimestamp(funding_times[-1] / 1000, timezone.utc).isoformat() if funding_times else None,
+            "funding_rows_present": bool(funding_rows),
+        }
+        if not funding_rows:
+            report["passed"] = False
+        print(f"  {len(funding_rows)} funding events", flush=True)
 
     report_path = output / "backtest" / "hourly_backfill_report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
