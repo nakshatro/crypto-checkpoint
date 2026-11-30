@@ -76,6 +76,18 @@ def normalize_timestamp(value: str) -> int:
     return ts
 
 
+def normalize_funding_timestamp(value: str) -> tuple[int, int]:
+    """Return hourly-aligned funding time and original archive calc_time."""
+    source_ts = normalize_timestamp(value)
+    aligned_ts = round(source_ts / HOUR_MS) * HOUR_MS
+    offset_ms = abs(source_ts - aligned_ts)
+    if offset_ms > 1000:
+        raise ValueError(
+            f"Funding calc_time is {offset_ms}ms from an hourly boundary: {source_ts}"
+        )
+    return aligned_ts, source_ts
+
+
 def fetch_market(category: str, symbol: str, start_ms: int, end_ms: int) -> list[dict]:
     """Fetch monthly Binance Vision spot or USD-M futures klines."""
     rows: dict[int, dict] = {}
@@ -120,14 +132,7 @@ def fetch_funding(symbol: str, start_ms: int, end_ms: int) -> list[dict]:
             if len(item) < 3:
                 continue
             try:
-                source_ts = normalize_timestamp(item[0])
-                aligned_ts = round(source_ts / HOUR_MS) * HOUR_MS
-                offset_ms = abs(source_ts - aligned_ts)
-                if offset_ms > 1000:
-                    raise ValueError(
-                        f"Funding calc_time is {offset_ms}ms from an hourly boundary: {source_ts}"
-                    )
-                ts = aligned_ts
+                ts, source_ts = normalize_funding_timestamp(item[0])
                 rate = float(item[2])
                 if start_ms <= ts <= end_ms and math.isfinite(rate):
                     rows[ts] = {
