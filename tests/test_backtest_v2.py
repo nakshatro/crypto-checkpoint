@@ -74,6 +74,17 @@ class BacktestV2Tests(unittest.TestCase):
         self.assertEqual(result["open_positions_at_end"], 0)
 
 
+    def test_precomputed_signals_match_reference_implementation(self):
+        rows = self.make_rows(120)
+        for strategy in ("trend", "reversal"):
+            cached = mod.signal_series(rows, strategy)
+            for history_len in (60, 75, 100, 120):
+                self.assertEqual(
+                    cached[history_len],
+                    mod.signal(rows[:history_len], strategy),
+                )
+
+
 
 if __name__ == "__main__":
     unittest.main()
