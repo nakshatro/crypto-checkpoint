@@ -725,9 +725,10 @@ def build_feature_snapshot(snap, now_dt):
   },
   "coins":coins,
   "limitations":{
-   "raw_ohlcv_series_archived_separately":True,
+   "raw_ohlcv_series_included":False,
    "raw_headline_text_not_archived":True,
    "derivatives_history_series_not_archived":"Current point-in-time summaries, history counts, percentiles and model layer components are archived; raw provider series are not.",
+   "raw_ohlcv_retention":"OHLCV candles are not duplicated in this feature archive; consult separate market-data/backfill artifacts and their retention limits.",
   },
  }
  return record
@@ -740,7 +741,7 @@ def append_feature_snapshot(path,record):
  snapshot_id=record.get("snapshot_id")
  if path.exists() and path.stat().st_size:
   with path.open("rb") as stream:
-   stream.seek(max(0,path.stat().st_size-8192))
+   stream.seek(max(0,path.stat().st_size-65536))
    tail=stream.read().decode("utf-8","replace").splitlines()
   if tail:
    try:
