@@ -11,6 +11,8 @@ No credentials are required. Public market data only.
 from __future__ import annotations
 
 import argparse
+import io
+import zipfile
 import csv
 import gzip
 import json
@@ -20,110 +22,111 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-BASE_URL = "https://api.bybit.com/v5/market/kline"
+BASE_URL = "https://data.binance.vision/data"
 COINS = ("btc", "eth", "xrp", "sol")
 SYMBOLS = {coin: coin.upper() + "USDT" for coin in COINS}
 HOUR_MS = 60 * 60 * 1000
 FIELDS = ("open_time_ms", "open", "high", "low", "close", "volume")
 FUNDING_FIELDS = ("funding_time_ms", "funding_rate")
-FUNDING_URL = "https://api.bybit.com/v5/market/funding/history"
+FUNDING_URL = "https://data.binance.vision/data/futures/um/monthly/fundingRate"
 
 
-def request_page(category: str, symbol: str, start_ms: int, end_ms: int,
-                 retries: int = 6) -> list[list[str]]:
-    params = urllib.parse.urlencode({
-        "category": category, "symbol": symbol, "interval": "60",
-        "start": start_ms, "end": end_ms, "limit": 1000,
-    })
-    url = BASE_URL + "?" + params
-    for attempt in range(retries):
+def month_starts(start_ms: int, end_ms: int):
+    start = datetime.fromtimestamp(start_ms / 1000, timezone.utc).replace(day=1)
+    end = datetime.fromtimestamp(end_ms / 1000, timezone.utc).replace(day=1)
+    current = start
+    while current <= end:
+        yield current
+        current = (current.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+
+def download_zip_csv(url: str) -> list[list[str]]:
+    last_error = None
+    for attempt in range(5):
         try:
             req = urllib.request.Request(
                 url, headers={"User-Agent": "crypto-checkpoint-backtest/2.0"}
             )
-            with urllib.request.urlopen(req, timeout=30) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            if payload.get("retCode") != 0:
-                raise RuntimeError(
-                    f"Bybit retCode={payload.get('retCode')}: {payload.get('retMsg')}"
-                )
-            return payload.get("result", {}).get("list", [])
-        except Exception:
-            if attempt + 1 == retries:
-                raise
-            time.sleep(min(2 ** attempt, 30))
-    return []
+            with urllib.request.urlopen(req, timeout=60) as response:
+                raw = response.read()
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                names = [name for name in archive.namelist() if name.lower().endswith(".csv")]
+                if not names:
+                    raise RuntimeError(f"No CSV member in archive: {url}")
+                with archive.open(names[0]) as stream:
+                    text = io.TextIOWrapper(stream, encoding="utf-8-sig", newline="")
+                    return list(csv.reader(text))
+        except Exception as exc:
+            last_error = exc
+            if attempt == 4:
+                break
+            time.sleep(min(2 ** attempt, 20))
+    raise RuntimeError(f"Unable to download archive {url}: {last_error}") from last_error
+
+
+def normalize_timestamp(value: str) -> int:
+    ts = int(float(value))
+    # Binance spot archive timestamps switched to microseconds from 2025-01-01.
+    if ts > 100_000_000_000_000:
+        ts //= 1000
+    return ts
 
 
 def fetch_market(category: str, symbol: str, start_ms: int, end_ms: int) -> list[dict]:
+    """Fetch monthly Binance Vision spot or USD-M futures klines."""
     rows: dict[int, dict] = {}
-    # Use bounded windows to avoid ambiguous pagination and API max-page truncation.
-    window_ms = 999 * HOUR_MS
-    cursor = start_ms
-    while cursor <= end_ms:
-        window_end = min(cursor + window_ms, end_ms)
-        page = request_page(category, symbol, cursor, window_end)
+    market_path = "spot" if category == "spot" else "futures/um"
+    for month in month_starts(start_ms, end_ms):
+        ym = month.strftime("%Y-%m")
+        filename = f"{symbol}-1h-{ym}.zip"
+        url = f"{BASE_URL}/{market_path}/monthly/klines/{symbol}/1h/{filename}"
+        page = download_zip_csv(url)
         for item in page:
             if len(item) < 6:
                 continue
-            ts = int(item[0])
-            if start_ms <= ts <= end_ms and ts % HOUR_MS == 0:
+            try:
+                ts = normalize_timestamp(item[0])
+                if not start_ms <= ts <= end_ms:
+                    continue
+                o, h, low, close, volume = [float(x) for x in item[1:6]]
+                if min(o, h, low, close) <= 0:
+                    continue
+                if not all(math.isfinite(x) for x in (o, h, low, close, volume)):
+                    continue
                 rows[ts] = {
-                    "open_time_ms": ts,
-                    "open": item[1], "high": item[2], "low": item[3],
-                    "close": item[4], "volume": item[5],
+                    "open_time_ms": ts, "open": o, "high": h,
+                    "low": low, "close": close, "volume": max(0.0, volume),
                 }
-        cursor = window_end + HOUR_MS
-        time.sleep(0.12)
+            except (TypeError, ValueError, IndexError):
+                # Header rows are present in some archive eras and absent in others.
+                continue
+        time.sleep(0.08)
     return [rows[k] for k in sorted(rows)]
 
 
 def fetch_funding(symbol: str, start_ms: int, end_ms: int) -> list[dict]:
-    """Fetch complete Bybit linear funding history using the endpoint cursor."""
+    """Fetch monthly Binance USD-M funding archives for the backtest window."""
     rows: dict[int, dict] = {}
-    cursor = None
-    seen_cursors = set()
-    while True:
-        params = {
-            "category": "linear", "symbol": symbol,
-            "startTime": start_ms, "endTime": end_ms, "limit": 200,
-        }
-        if cursor:
-            params["cursor"] = cursor
-        url = FUNDING_URL + "?" + urllib.parse.urlencode(params)
-        payload = None
-        for attempt in range(6):
-            try:
-                req = urllib.request.Request(
-                    url, headers={"User-Agent": "crypto-checkpoint-backtest/2.0"}
-                )
-                with urllib.request.urlopen(req, timeout=30) as response:
-                    payload = json.loads(response.read().decode("utf-8"))
-                if payload.get("retCode") != 0:
-                    raise RuntimeError(
-                        f"Bybit funding retCode={payload.get('retCode')}: {payload.get('retMsg')}"
-                    )
-                break
-            except Exception:
-                if attempt == 5:
-                    raise
-                time.sleep(min(2 ** attempt, 30))
-        result = payload.get("result", {})
-        page = result.get("list", [])
+    for month in month_starts(start_ms, end_ms):
+        ym = month.strftime("%Y-%m")
+        filename = f"{symbol}-fundingRate-{ym}.zip"
+        url = f"{FUNDING_URL}/{symbol}/{filename}"
+        page = download_zip_csv(url)
         for item in page:
-            ts = int(item.get("fundingRateTimestamp") or item.get("funding_time_ms"))
-            rate = float(item["fundingRate"])
-            if start_ms <= ts <= end_ms and math.isfinite(rate):
-                rows[ts] = {"funding_time_ms": ts, "funding_rate": rate}
-        next_cursor = result.get("nextPageCursor")
-        if not next_cursor or next_cursor in seen_cursors or not page:
-            break
-        seen_cursors.add(next_cursor)
-        cursor = next_cursor
-        time.sleep(0.12)
+            if len(item) < 3:
+                continue
+            try:
+                ts = normalize_timestamp(item[0])
+                rate = float(item[2])
+                if start_ms <= ts <= end_ms and math.isfinite(rate):
+                    rows[ts] = {"funding_time_ms": ts, "funding_rate": rate}
+            except (TypeError, ValueError, IndexError):
+                # Header rows are present in some archive eras and absent in others.
+                continue
+        time.sleep(0.08)
     return [rows[k] for k in sorted(rows)]
 
 
@@ -190,14 +193,17 @@ def main() -> int:
     if args.days < 30 or args.days > 2000:
         parser.error("--days must be between 30 and 2000")
 
-    # Only closed hourly candles: latest candle open time is the previous full hour.
-    now_ms = int(time.time() * 1000)
-    end_ms = (now_ms // HOUR_MS) * HOUR_MS - HOUR_MS
+    # Binance Vision publishes daily files the next day and monthly files
+    # after month-end. Anchor on the last completed UTC month so every archive
+    # in this reproducible window is published and immutable for this run.
+    now = datetime.now(timezone.utc)
+    end_dt = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    end_ms = int(end_dt.timestamp() * 1000)
     start_ms = end_ms - (args.days * 24 - 1) * HOUR_MS
     output = Path(args.output_dir)
     report = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "source": "Bybit V5 public market kline API",
+        "source": "Binance Vision public monthly spot/USD-M futures kline and funding archives",
         "interval": "1h", "requested_days": args.days,
         "start_utc": datetime.fromtimestamp(start_ms / 1000, timezone.utc).isoformat(),
         "end_utc": datetime.fromtimestamp(end_ms / 1000, timezone.utc).isoformat(),
@@ -207,7 +213,7 @@ def main() -> int:
     for coin, symbol in SYMBOLS.items():
         report["markets"][coin] = {}
         for category, suffix in (("spot", "spot"), ("linear", "linear")):
-            print(f"Fetching {category} {symbol} ...", flush=True)
+            print(f"Fetching Binance Vision {category} {symbol} ...", flush=True)
             rows = fetch_market(category, symbol, start_ms, end_ms)
             path = output / f"{coin}_{suffix}_1h.csv.gz"
             write_gzip_csv(path, rows)
@@ -220,7 +226,7 @@ def main() -> int:
             print(f"  {result['rows']}/{result['expected_rows']} candles "
                   f"({result['coverage_pct']}% coverage)", flush=True)
 
-        print(f"Fetching funding history {symbol} ...", flush=True)
+        print(f"Fetching Binance Vision funding history {symbol} ...", flush=True)
         funding_rows = fetch_funding(symbol, start_ms, end_ms)
         funding_path = output / f"{coin}_funding.csv.gz"
         write_funding_gzip_csv(funding_path, funding_rows)
