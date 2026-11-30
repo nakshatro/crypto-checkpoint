@@ -605,7 +605,7 @@ def build_feature_snapshot(snap, now_dt):
  """Build a compact, point-in-time record of the inputs and outputs used by CMI."""
  context=snap.get("model_context",{}) or {}
  headlines=context.get("headlines",[]) or []
- headline_digest=hashlib.sha256("\n".join(str(x) for x in headlines).encode("utf-8")).hexdigest()
+ headline_digest=context.get("headline_titles_sha256") or hashlib.sha256("\n".join(str(x) for x in headlines).encode("utf-8")).hexdigest()
  coins={}
  for coin,v in (snap.get("coins",{}) or {}).items():
   if not isinstance(v,dict) or "error" in v: continue
@@ -630,6 +630,7 @@ def build_feature_snapshot(snap, now_dt):
      "name":component.get("name"),
      "score":_finite_number(component.get("score")),
      "weight":_finite_number(component.get("weight")),
+     "note":str(component.get("note") or "")[:180],
     })
    layer_inputs[layer]={"score":_finite_number(detail.get("score")),"components":components}
   horizons={}
@@ -706,7 +707,7 @@ def build_feature_snapshot(snap, now_dt):
    },
    "level_validation":v.get("level_validation"),
    "support_resistance":v.get("support_resistance"),
-   "analogue_forecasts":v.get("forecasts",[]),
+   "analogue_forecasts":[{k:item.get(k) for k in ("horizon","up_frequency_pct","median_return_pct","range_10_90_pct","analogue_count","rolling_168h_hourly_sigma_pct","volatility_blend_weight")} for item in (v.get("forecasts",[]) or [])],
   }
  record={
   "schema_version":1,
@@ -719,7 +720,7 @@ def build_feature_snapshot(snap, now_dt):
    "stablecoin_supply_change_30d":_finite_number(context.get("stablecoin_30d")),
    "etf_flows":context.get("etf_flows",{}),
    "events":[{k:e.get(k) for k in ("name","time_utc","date_utc","time_exact","source")} for e in (context.get("events",[]) or [])],
-   "headline_count":len(headlines),
+   "headline_count":context.get("headline_count",len(headlines)),
    "headline_titles_sha256":headline_digest,
   },
   "coins":coins,
@@ -899,7 +900,7 @@ def update_event_tracker(events,snap,hist,now_dt):
  return store
 
 def main():
- now=datetime.now(timezone.utc).isoformat(); model_context=global_model_context(); model_context["btc_daily"]=daily_candles("BTCUSDT"); snap={"updated_at":now,"source":"OKX public hourly candles plus five-layer model; missing components disclosed","model_context":{"fear_greed":model_context.get("fear_greed",[])[-1] if model_context.get("fear_greed") else None,"stablecoin_30d":model_context.get("stablecoin_30d"),"headline_count":len(model_context.get("headlines",[])),"events":model_context.get("events",[]),"etf_flows":model_context.get("etf_flow_metadata",{})},"coins":{}}; issues=[]
+ now=datetime.now(timezone.utc).isoformat(); model_context=global_model_context(); model_context["btc_daily"]=daily_candles("BTCUSDT"); snap={"updated_at":now,"source":"OKX public hourly candles plus five-layer model; missing components disclosed","model_context":{"fear_greed":model_context.get("fear_greed",[])[-1] if model_context.get("fear_greed") else None,"stablecoin_30d":model_context.get("stablecoin_30d"),"headline_count":len(model_context.get("headlines",[])),"headline_titles_sha256":hashlib.sha256("\n".join(model_context.get("headlines",[])).encode("utf-8")).hexdigest(),"events":model_context.get("events",[]),"etf_flows":model_context.get("etf_flow_metadata",{})},"coins":{}}; issues=[]
  for coin,symbol in SYMBOLS.items():
   try:
    rows=fetch_rows(symbol); f,forecasts=make_forecasts(rows); last=rows[-1]
