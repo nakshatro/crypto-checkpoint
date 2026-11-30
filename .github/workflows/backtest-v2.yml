@@ -70,14 +70,16 @@ jobs:
                           "max_drawdown_pct", "sharpe_annualized_hourly"
                       )
                   })
-          benchmark = report["benchmarks"]["spot_equal_weight_buy_and_hold"]
-          assert benchmark["starting_capital_usdt"] == 1000.0
-          print("spot equal_weight_buy_and_hold", {
-              "ending_capital_usdt": benchmark["ending_capital_usdt"],
-              "net_pnl_usdt": benchmark["net_pnl_usdt"],
-              "return_pct": benchmark["return_pct"],
-          })
-          print("Validated all four $1,000 OHLCV-proxy portfolios and the spot baseline.")
+          for key in ("spot_equal_weight_buy_and_hold_100pct", "spot_equal_weight_buy_and_hold_40pct"):
+              benchmark = report["benchmarks"][key]
+              assert benchmark["starting_capital_usdt"] == 1000.0
+              print(key, {
+                  "gross_exposure_pct": benchmark["gross_exposure_pct"],
+                  "ending_capital_usdt": benchmark["ending_capital_usdt"],
+                  "net_pnl_usdt": benchmark["net_pnl_usdt"],
+                  "return_pct": benchmark["return_pct"],
+              })
+          print("Validated all four $1,000 OHLCV-proxy portfolios and both spot baselines.")
           PY
 
       - name: Upload full backfill and backtest reports
