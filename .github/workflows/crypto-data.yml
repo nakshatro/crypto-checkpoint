@@ -27,6 +27,9 @@ on:
       - "tests/test_backtest.py"
       - "tests/test_pre_move.py"
       - "tests/test_market_structure.py"
+      - "scripts/backtest_v2.py"
+      - "scripts/backfill_ohlcv_1h.py"
+      - "tests/test_backtest_v2.py"
       - ".github/workflows/crypto-data.yml"
   schedule:
     # Refresh twice per hour; GitHub Actions schedules are best-effort.
@@ -55,7 +58,7 @@ jobs:
         run: python -m pip install --disable-pip-version-check requests
       - name: Compile workers and run regression tests
         run: |
-          python -m py_compile cloud-predictor/worker/collector.py cloud-predictor/worker/market_structure.py cloud-predictor/worker/pre_move.py cloud-predictor/worker/pre_move_review.py cloud-predictor/worker/paper_trader.py cloud-predictor/worker/calibration_review.py
+          python -m py_compile cloud-predictor/worker/collector.py cloud-predictor/worker/market_structure.py cloud-predictor/worker/pre_move.py cloud-predictor/worker/pre_move_review.py cloud-predictor/worker/paper_trader.py cloud-predictor/worker/calibration_review.py scripts/backtest_v2.py scripts/backfill_ohlcv_1h.py
           python -m unittest discover -s tests -p 'test_*.py' -v
 
   update-data:

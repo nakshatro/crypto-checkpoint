@@ -1,0 +1,94 @@
+name: Crypto Checkpoint V2 Historical Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Historical lookback in days (30–730)"
+        required: true
+        default: "730"
+        type: string
+  pull_request:
+    paths:
+      - "scripts/backfill_ohlcv_1h.py"
+      - "scripts/backtest_v2.py"
+      - "tests/test_backtest_v2.py"
+      - ".github/workflows/backtest-v2.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crypto-checkpoint-v2-backtest
+  # A newer PR commit supersedes an older, potentially expensive historical replay.
+  cancel-in-progress: true
+
+jobs:
+  historical-backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout research branch
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile V2 scripts and run unit tests
+        run: |
+          python -m py_compile scripts/backfill_ohlcv_1h.py scripts/backtest_v2.py
+          python -m unittest discover -s tests -p 'test_backtest_v2.py' -v
+
+      - name: Backfill spot, linear futures and funding history
+        run: |
+          DAYS="${{ inputs.days || '730' }}"
+          python scripts/backfill_ohlcv_1h.py --days "$DAYS" --minimum-coverage 100
+
+      - name: Run V2 spot and futures portfolios
+        run: python scripts/backtest_v2.py
+
+      - name: Validate backtest report
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("data/historical/backtest/backtest_v2_report.json")
+          report = json.loads(p.read_text(encoding="utf-8"))
+          assert report.get("status") == "completed_ohlcv_proxy_only", report.get("status")
+          assert set(report.get("modes", {})) == {"spot", "futures"}
+          for mode in ("spot", "futures"):
+              assert set(report["modes"][mode]) == {"reversal", "trend"}
+              for strategy, metrics in report["modes"][mode].items():
+                  assert metrics["starting_capital_usdt"] == 1000.0
+                  assert metrics["open_positions_at_end"] == 0
+                  print(mode, strategy, {
+                      k: metrics[k] for k in (
+                          "ending_capital_usdt", "net_pnl_usdt", "return_pct",
+                          "trades", "win_rate_pct", "profit_factor",
+                          "max_drawdown_pct", "sharpe_annualized_hourly"
+                      )
+                  })
+          for key in ("spot_equal_weight_buy_and_hold_100pct", "spot_equal_weight_buy_and_hold_40pct"):
+              benchmark = report["benchmarks"][key]
+              assert benchmark["starting_capital_usdt"] == 1000.0
+              print(key, {
+                  "gross_exposure_pct": benchmark["gross_exposure_pct"],
+                  "ending_capital_usdt": benchmark["ending_capital_usdt"],
+                  "net_pnl_usdt": benchmark["net_pnl_usdt"],
+                  "return_pct": benchmark["return_pct"],
+              })
+          print("Validated all four $1,000 OHLCV-proxy portfolios and both spot baselines.")
+          PY
+
+      - name: Upload full backfill and backtest reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crypto-checkpoint-v2-backtest-${{ github.run_id }}
+          path: |
+            data/historical/*.csv.gz
+            data/historical/backtest/*.json
+          if-no-files-found: warn
+          retention-days: 30
