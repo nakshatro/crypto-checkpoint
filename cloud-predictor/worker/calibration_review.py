@@ -14,16 +14,50 @@ def select_non_overlapping_forecasts(rows,hours):
  return selected
 
 
+def load_forecast_history(data_dir=DATA):
+ """Merge legacy history.json and the longer-lived point-in-time JSONL archive."""
+ by_time={}
+ legacy_path=Path(data_dir)/"history.json"
+ try:
+  legacy=json.loads(legacy_path.read_text(encoding="utf-8"))
+ except Exception:
+  legacy=[]
+ for row in legacy:
+  if isinstance(row,dict) and row.get("updated_at"):
+   by_time[row["updated_at"]]=row
+ archive_path=Path(data_dir)/"feature_snapshots.jsonl"
+ if archive_path.exists():
+  with archive_path.open("r",encoding="utf-8") as stream:
+   for line in stream:
+    try:
+     record=json.loads(line)
+     stamp=record.get("captured_at_utc")
+     if not stamp: continue
+     coins={}
+     for coin,value in (record.get("coins") or {}).items():
+      model=value.get("model") or {}
+      horizons=model.get("horizons") or {}
+      price=value.get("price")
+      if price is None or not horizons: continue
+      coins[coin]={"price":price,"model":{"horizons":horizons}}
+     if coins:
+      by_time[stamp]={"updated_at":stamp,"coins":coins,"source":"feature_snapshots.jsonl"}
+    except (ValueError,TypeError):
+     continue
+ rows=list(by_time.values())
+ rows.sort(key=lambda x:x["updated_at"])
+ return rows
+
+
 def main():
- try: hist=json.loads((DATA/"history.json").read_text(encoding="utf-8"))
- except Exception: hist=[]
+ hist=load_forecast_history(DATA)
  series={}
  for row in hist:
   try:t=datetime.fromisoformat(row["updated_at"].replace("Z","+00:00"))
   except Exception:continue
   for c,v in (row.get("coins") or {}).items():
    if v.get("price") is not None and "error" not in v:series.setdefault(c,[]).append((t,v))
- out={"updated_at":datetime.now(timezone.utc).isoformat(),"method":"Nearest archived snapshot within 90m of target. At most one forecast origin per coin per horizon interval is scored to reduce overlapping outcomes. Historical base-rate baseline is expanding and uses only earlier matured outcomes for that coin/horizon (starts at 50% until prior outcomes exist), avoiding look-ahead.","horizons":{}}
+ out={"updated_at":datetime.now(timezone.utc).isoformat(),"method":"Nearest archived snapshot within 90m of target; combines legacy history.json with the longer-lived feature_snapshots.jsonl archive. At most one forecast origin per coin per horizon interval is scored to reduce overlapping outcomes. Historical base-rate baseline is expanding and uses only earlier matured outcomes for that coin/horizon (starts at 50% until prior outcomes exist), avoiding look-ahead.","horizons":{}}
  for hz,hours in (("4h",4),("24h",24),("72h",72)):
   result={}; pooled=[]
   for coin,ss in sorted(series.items()):
